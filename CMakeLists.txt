@@ -32,6 +32,9 @@ target_include_directories(titanext_core INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/i
 # Test Suite Executable
 add_executable(titanext_tests tests/test_ext4.cpp)
 target_link_libraries(titanext_tests PRIVATE titanext_core)
+if (WIN32)
+    target_link_libraries(titanext_tests PRIVATE advapi32)
+endif()
 
 # CLI Formatting Tool
 add_executable(titanext_format src/tools/titanext_format.cpp)

@@ -260,12 +260,21 @@ struct Ext4Inode {
     uint8_t  i_pad[96];
 
     [[nodiscard]] uint64_t FileSize() const noexcept {
-        return (static_cast<uint64_t>(i_size_high) << 32) | i_size_lo;
+        // In ext2/3/4, offset 0x6C is i_size_high ONLY for regular files;
+        // for directories it is i_dir_acl and must NOT be shifted into file size.
+        if (IsRegularFile()) {
+            return (static_cast<uint64_t>(i_size_high) << 32) | i_size_lo;
+        }
+        return i_size_lo;
     }
 
     void SetFileSize(uint64_t sz) noexcept {
         i_size_lo = static_cast<uint32_t>(sz & 0xFFFFFFFF);
-        i_size_high = static_cast<uint32_t>((sz >> 32) & 0xFFFFFFFF);
+        if (IsRegularFile()) {
+            i_size_high = static_cast<uint32_t>((sz >> 32) & 0xFFFFFFFF);
+        } else {
+            i_size_high = 0;
+        }
     }
 
     [[nodiscard]] bool IsDirectory() const noexcept {
@@ -274,6 +283,10 @@ struct Ext4Inode {
 
     [[nodiscard]] bool IsRegularFile() const noexcept {
         return (i_mode & EXT4_S_IFMT) == EXT4_S_IFREG;
+    }
+
+    [[nodiscard]] bool IsSymlink() const noexcept {
+        return (i_mode & EXT4_S_IFMT) == EXT4_S_IFLNK;
     }
 
     [[nodiscard]] bool HasExtents() const noexcept {
@@ -305,6 +318,7 @@ struct FileExtentMapping {
     uint32_t logicalBlock{0};
     uint64_t physicalBlock{0};
     uint16_t blockCount{0};
+    bool     unwritten{false};
 };
 
 } // namespace titanext
