@@ -5,14 +5,18 @@
 #include "titanext/winfsp_bridge.hpp"
 #endif
 
-#include <iostream>
-#include <vector>
-#include <string>
-#include <filesystem>
-#include <fstream>
-#include <thread>
+#include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
 
 namespace fs = std::filesystem;
 
@@ -28,6 +32,18 @@ static int g_failures = 0;
         } \
     } while (0)
 
+namespace {
+
+std::vector<uint8_t> MakeDeterministicPattern(size_t size, uint8_t seed) {
+    std::vector<uint8_t> out(size);
+    for (size_t i = 0; i < size; ++i) {
+        out[i] = static_cast<uint8_t>(((i * 131U) + (static_cast<size_t>(seed) * 37U) + (i >> 8)) & 0xFFU);
+    }
+    return out;
+}
+
+} // namespace
+
 void TestCrc32c() {
     std::cout << "\n=== TestCrc32c ===\n";
     std::string test = "123456789";
@@ -39,6 +55,10 @@ void TestCrc32c() {
     std::span<const uint8_t> emptyData(reinterpret_cast<const uint8_t*>(empty.data()), 0);
     uint32_t crcEmpty = titanext::Crc32c::Calculate(emptyData);
     TEST_ASSERT(crcEmpty == 0x00000000U, "CRC32C empty vector");
+
+    // Verify raw Castagnoli complement relation: Calculate(x) == ~Raw(x)
+    uint32_t rawCrc = titanext::Crc32c::Raw(data);
+    TEST_ASSERT((rawCrc ^ 0xFFFFFFFFU) == crc, "CRC32C raw mode matches ext4 metadata_csum specification");
 }
 
 void TestCompressionAndBounds() {
@@ -73,7 +93,6 @@ void TestCompressionAndBounds() {
 
     // Malformed LZ4: offset exceeding written output (must fail safely without pointer UB)
     {
-        // token: 1 literal (0x10), literal 'X', offset = 0x0005 (> 1 written byte!)
         std::vector<uint8_t> badOffset = { 0x10, 'X', 0x05, 0x00 };
         std::vector<uint8_t> out(16, 0);
         TEST_ASSERT(!titanext::CompressionEngine::DecompressLZ4(badOffset, out), "LZ4 rejects out-of-bounds back-reference offset");
@@ -128,14 +147,19 @@ void TestExt4FormatAndMount() {
     TEST_ASSERT(engine.BlockSize() == 4096, "Block size is 4096 bytes");
     TEST_ASSERT(engine.InodeSize() == 256, "Inode size is 256 bytes");
     TEST_ASSERT(engine.VolumeLabel() == label, "Volume label matches");
+    TEST_ASSERT(engine.HasMetadataCsum(), "METADATA_CSUM enabled on newly formatted ext4 volume");
+    TEST_ASSERT(engine.HasJournal(), "JBD2 Journal enabled on newly formatted ext4 volume");
 
     const auto& sb = engine.SuperBlock();
     TEST_ASSERT(sb.s_magic == titanext::EXT4_SUPER_MAGIC, "Superblock magic is 0xEF53");
     TEST_ASSERT(sb.s_inode_size == 256, "Superblock s_inode_size is 256 bytes");
     TEST_ASSERT(sb.s_first_ino == 11, "First user inode is 11");
     TEST_ASSERT(sb.s_feature_incompat & titanext::EXT4_FEATURE_INCOMPAT_EXTENTS, "Extents feature enabled");
+    TEST_ASSERT(sb.s_checksum == titanext::Ext4Engine::ComputeSuperBlockChecksum(sb),
+                "Superblock s_checksum matches Castagnoli CRC32C");
     // Verify free inodes count matches exact 11 allocated inodes (1..10 reserved + 11 README.txt)
-    TEST_ASSERT(sb.s_free_inodes_count == sb.s_inodes_count - 11, "Free inodes count matches exact bitmap allocation (11 used)");
+    TEST_ASSERT(sb.s_free_inodes_count == sb.s_inodes_count - 11,
+                "Free inodes count matches exact bitmap allocation (11 used)");
 
     // Verify block bitmap popcount matches s_free_blocks_count_lo
     std::vector<uint8_t> bBmp;
@@ -234,7 +258,7 @@ void TestMultiGroupFormatOver128MB() {
     titanext::ScrubReport report{};
     TEST_ASSERT(engine.CheckAndScrub(report), "CheckAndScrub on 144 MB volume succeeded");
     TEST_ASSERT(report.isClean && report.errorsDetected == 0,
-                "Multi-group (>128 MB) volume has valid GDT entries for ALL block groups");
+                "Multi-group (>128 MB) volume has valid GDT entries, bitmaps, and SPARSE_SUPER backup SB");
 
     engine.Close();
     fs::remove_all(tempDir);
@@ -288,7 +312,6 @@ void TestExt2Legacy128BInodeIndirectAndSymlink() {
     writeInode128(2, root);
 
     // Regular file (inode 11): direct + single indirect + double indirect + triple indirect
-    // 1024 ptrs/block at 4KB block size
     constexpr uint32_t PTRS = BLK / 4; // 1024
     const uint32_t logicalDirect = 0;
     const uint32_t logicalSingle = 12 + 5;
@@ -306,21 +329,19 @@ void TestExt2Legacy128BInodeIndirectAndSymlink() {
     std::memcpy(reg.i_block, regPtrs, sizeof(regPtrs));
     writeInode128(11, reg);
 
-    // Populate indirect pointer blocks
     uint32_t val = 34;
-    std::memcpy(img.data() + 31ULL * BLK + 5 * 4, &val, 4); // single[5] = 34
+    std::memcpy(img.data() + 31ULL * BLK + 5 * 4, &val, 4);
     val = 33;
-    std::memcpy(img.data() + 32ULL * BLK + 0 * 4, &val, 4); // double L1[0] = 33
+    std::memcpy(img.data() + 32ULL * BLK + 0 * 4, &val, 4);
     val = 35;
-    std::memcpy(img.data() + 33ULL * BLK + 3 * 4, &val, 4); // double L2[3] = 35
+    std::memcpy(img.data() + 33ULL * BLK + 3 * 4, &val, 4);
     val = 37;
-    std::memcpy(img.data() + 36ULL * BLK + 0 * 4, &val, 4); // triple L1[0] = 37
+    std::memcpy(img.data() + 36ULL * BLK + 0 * 4, &val, 4);
     val = 38;
-    std::memcpy(img.data() + 37ULL * BLK + 0 * 4, &val, 4); // triple L2[0] = 38
+    std::memcpy(img.data() + 37ULL * BLK + 0 * 4, &val, 4);
     val = 39;
-    std::memcpy(img.data() + 38ULL * BLK + 2 * 4, &val, 4); // triple L3[2] = 39
+    std::memcpy(img.data() + 38ULL * BLK + 2 * 4, &val, 4);
 
-    // Fill data blocks with distinct patterns
     std::memset(img.data() + 30ULL * BLK, 0xAA, BLK);
     std::memset(img.data() + 34ULL * BLK, 0xBB, BLK);
     std::memset(img.data() + 35ULL * BLK, 0xCC, BLK);
@@ -335,7 +356,7 @@ void TestExt2Legacy128BInodeIndirectAndSymlink() {
     std::memcpy(sym.i_block, symTarget.data(), symTarget.size());
     writeInode128(12, sym);
 
-    // Root dir block 20: '.', '..', 'indirect.bin' (file_type=0!), 'link.sym' (file_type=0!)
+    // Root dir block 20
     auto* de0 = reinterpret_cast<titanext::Ext4DirEntry2*>(img.data() + 20ULL * BLK);
     de0->inode = 2; de0->rec_len = 12; de0->name_len = 1; de0->file_type = 0; de0->name[0] = '.';
     auto* de1 = reinterpret_cast<titanext::Ext4DirEntry2*>(img.data() + 20ULL * BLK + 12);
@@ -401,12 +422,10 @@ void TestUnwrittenExtentAndCorruptionGuards() {
     // 1. Test unwritten extent (ee_len > 32768) MUST zero-fill instead of leaking stale disk bytes!
     {
         std::fstream f(imgPath, std::ios::in | std::ios::out | std::ios::binary);
-        // Write stale secret bytes into physical block 600
         std::vector<uint8_t> stale(4096, 0xDE);
         f.seekp(600ULL * 4096, std::ios::beg);
         f.write(reinterpret_cast<const char*>(stale.data()), 4096);
 
-        // Write inode 12 with an unwritten extent (ee_len = 32768 + 1 = 32769) pointing to block 600
         titanext::Ext4Inode uIno{};
         uIno.i_mode = titanext::EXT4_S_IFREG | 0644;
         uIno.i_size_lo = 4096;
@@ -449,7 +468,7 @@ void TestUnwrittenExtentAndCorruptionGuards() {
         badEntries.i_flags = titanext::EXT4_EXTENTS_FL;
         auto* bh = reinterpret_cast<titanext::Ext4ExtentHeader*>(badEntries.i_block);
         bh->eh_magic = titanext::EXT4_EXT_MAGIC;
-        bh->eh_entries = 100; // > 4 inline max
+        bh->eh_entries = 100;
         bh->eh_max = 4;
         bh->eh_depth = 0;
         TEST_ASSERT(!engine.ResolveExtents(badEntries, maps), "ResolveExtents rejects eh_entries > 4 inline");
@@ -467,7 +486,7 @@ void TestUnwrittenExtentAndCorruptionGuards() {
             ch->eh_magic = titanext::EXT4_EXT_MAGIC;
             ch->eh_entries = 1;
             ch->eh_max = 340;
-            ch->eh_depth = 1; // Same depth as parent -> infinite cycle if unchecked!
+            ch->eh_depth = 1;
             auto* cidx = reinterpret_cast<titanext::Ext4ExtentIdx*>(cycBlk.data() + 12);
             cidx->ei_block = 0;
             cidx->ei_leaf_lo = 601;
@@ -492,7 +511,7 @@ void TestUnwrittenExtentAndCorruptionGuards() {
         std::vector<uint8_t> raw(8192, 0);
         titanext::Ext4SuperBlock badSb{};
         badSb.s_magic = titanext::EXT4_SUPER_MAGIC;
-        badSb.s_log_block_size = 31; // shift UB if unguarded!
+        badSb.s_log_block_size = 31;
         badSb.s_blocks_per_group = 0;
         badSb.s_inodes_per_group = 0;
         std::memcpy(raw.data() + 1024, &badSb, sizeof(badSb));
@@ -512,7 +531,7 @@ void TestUnwrittenExtentAndCorruptionGuards() {
         auto* de = reinterpret_cast<titanext::Ext4DirEntry2*>(badDir.data());
         de->inode = 11;
         de->rec_len = 12;
-        de->name_len = 250; // 8 + 250 > 12!
+        de->name_len = 250;
         de->file_type = titanext::EXT4_FT_REG_FILE;
         f.seekp(517ULL * 4096, std::ios::beg);
         f.write(reinterpret_cast<const char*>(badDir.data()), 4096);
@@ -528,6 +547,633 @@ void TestUnwrittenExtentAndCorruptionGuards() {
     fs::remove_all(tempDir);
 }
 
+// ============================================================================
+// NEW PARITY TESTS (a)-(d): Cold-Remount, Multi-Session, Bit-Rot, JBD2 Replay
+// ============================================================================
+
+void TestColdRemountPersistenceMemoryDevice() {
+    std::cout << "\n=== TestColdRemountPersistenceMemoryDevice ===\n";
+
+    auto memDev = titanext::MemoryBlockDevice::CreateWithSize(16ULL * 1024 * 1024, 4096, "MemExt4");
+    TEST_ASSERT(memDev && memDev->isOnline(), "MemoryBlockDevice 16 MiB created");
+
+    const std::string expectedSmall = "Hello Persistent Ext4 World! Updated v2.";
+    const auto expectedLarge96k = MakeDeterministicPattern(98304, 0x31); // 96 KiB (>64 KiB)
+    const auto expectedFragA = MakeDeterministicPattern(81920, 0x55);    // 80 KiB, 5+ extents -> depth 1!
+    const auto expectedFragBFull = MakeDeterministicPattern(81920, 0x77);
+    const std::vector<uint8_t> expectedFragBTrunc(expectedFragBFull.begin(), expectedFragBFull.begin() + 20000);
+    const std::string expectedDeep = "Deep nested file moved to archive";
+
+    uint64_t expectedFreeBlocks = 0;
+    uint32_t expectedFreeInodes = 0;
+
+    // Session 1: Format + full nested tree + small/multi-extent files + overwrite + truncate + rename + delete
+    {
+        titanext::Ext4Volume vol;
+        TEST_ASSERT(vol.format(memDev, "MemPersist"), "Format & mount Ext4Volume on MemoryBlockDevice");
+        const uint64_t initialFreeBlks = vol.FreeBlocks();
+        const uint32_t initialFreeInos = vol.FreeInodes();
+
+        TEST_ASSERT(vol.mkdir("/alpha"), "mkdir /alpha");
+        TEST_ASSERT(vol.mkdir("/alpha/beta"), "mkdir /alpha/beta");
+        TEST_ASSERT(vol.mkdir("/alpha/beta/gamma"), "mkdir /alpha/beta/gamma");
+        TEST_ASSERT(vol.mkdir("/archive"), "mkdir /archive");
+
+        TEST_ASSERT(vol.createFile("/alpha/empty.dat"), "createFile empty 0-byte file");
+        TEST_ASSERT(vol.writeFile("/alpha/hello.txt", std::string("Hello initial version")), "write initial small file");
+        TEST_ASSERT(vol.writeFile("/alpha/hello.txt", expectedSmall), "overwrite small file cleanly");
+        TEST_ASSERT(vol.writeFile("/alpha/beta/gamma/deep.txt", expectedDeep), "write deeply nested file");
+        TEST_ASSERT(vol.writeFile("/alpha/large_96k.bin", std::span<const uint8_t>(expectedLarge96k)),
+                    "write contiguous 96 KiB (>64 KiB) file");
+
+        // Interleave 5x 16 KiB chunks between frag_a.bin and frag_b.bin to guarantee >= 5 non-contiguous extents
+        // (forces depth 0 -> depth 1 external extent tree block with Ext4ExtentTail CRC32C checksum!)
+        TEST_ASSERT(vol.createFile("/alpha/frag_a.bin"), "createFile /alpha/frag_a.bin");
+        TEST_ASSERT(vol.createFile("/alpha/frag_b.bin"), "createFile /alpha/frag_b.bin");
+        for (size_t chunkIdx = 0; chunkIdx < 5; ++chunkIdx) {
+            const size_t off = chunkIdx * 16384;
+            TEST_ASSERT(vol.writeFile("/alpha/frag_a.bin", off,
+                                      std::span<const uint8_t>(expectedFragA.data() + off, 16384), false),
+                        "write frag_a chunk " + std::to_string(chunkIdx));
+            TEST_ASSERT(vol.writeFile("/alpha/frag_b.bin", off,
+                                      std::span<const uint8_t>(expectedFragBFull.data() + off, 16384), false),
+                        "write frag_b chunk " + std::to_string(chunkIdx));
+        }
+
+        // Verify frag_a.bin truly promoted to a depth-1 external extent tree with >= 5 extents!
+        titanext::Ext4Inode fragIno{};
+        TEST_ASSERT(vol.stat("/alpha/frag_a.bin", fragIno), "stat frag_a.bin");
+        titanext::Ext4ExtentHeader fragHdr{};
+        std::memcpy(&fragHdr, fragIno.i_block, sizeof(fragHdr));
+        std::vector<titanext::FileExtentMapping> fragMaps;
+        TEST_ASSERT(vol.ResolveExtents(fragIno, fragMaps), "ResolveExtents on depth-1 frag_a.bin");
+        TEST_ASSERT(fragHdr.eh_depth == 1 && fragMaps.size() >= 5,
+                    "frag_a.bin promoted to real depth-1 external extent tree (>= 5 extents)");
+
+        // Truncate frag_b.bin from 80 KiB down to 20,000 bytes
+        const uint64_t freeBeforeTrunc = vol.FreeBlocks();
+        TEST_ASSERT(vol.truncate("/alpha/frag_b.bin", 20000), "truncate frag_b.bin to 20000 bytes");
+        TEST_ASSERT(vol.FreeBlocks() > freeBeforeTrunc, "truncate reclaimed freed data blocks");
+
+        // Rename file and move directory across parents
+        TEST_ASSERT(vol.rename("/alpha/beta/gamma/deep.txt", "/archive/moved_deep.txt"),
+                    "rename file across directories");
+        TEST_ASSERT(vol.rename("/alpha/beta/gamma", "/archive/gamma_moved"),
+                    "rename directory across parents");
+
+        // Create temporary 32 KiB file + empty dir, then delete both and check exact reclamation
+        const uint64_t freeBeforeTemp = vol.FreeBlocks();
+        const uint32_t inosBeforeTemp = vol.FreeInodes();
+        const auto tmpData = MakeDeterministicPattern(32768, 0x99);
+        TEST_ASSERT(vol.writeFile("/alpha/temp_del.bin", std::span<const uint8_t>(tmpData)), "write temp_del.bin");
+        TEST_ASSERT(vol.mkdir("/alpha/temp_dir"), "mkdir temp_dir");
+        TEST_ASSERT(vol.deleteFile("/alpha/temp_del.bin"), "deleteFile temp_del.bin");
+        TEST_ASSERT(vol.rmdir("/alpha/temp_dir"), "rmdir temp_dir");
+        TEST_ASSERT(vol.FreeBlocks() == freeBeforeTemp && vol.FreeInodes() == inosBeforeTemp,
+                    "deleteFile + rmdir reclaimed exact blocks and inodes with 0 leaks");
+
+        TEST_ASSERT(vol.FreeBlocks() < initialFreeBlks && vol.FreeInodes() < initialFreeInos,
+                    "Allocated blocks/inodes accounted in superblock");
+
+        titanext::ScrubReport preRep{};
+        TEST_ASSERT(vol.check(preRep) && preRep.isClean && preRep.errorsDetected == 0,
+                    "Pre-unmount check() reports 0 errors");
+
+        expectedFreeBlocks = vol.FreeBlocks();
+        expectedFreeInodes = vol.FreeInodes();
+        vol.unmount();
+    } // Ext4Volume completely destroyed here!
+
+    // Cold Remount: brand-new Ext4Volume purely from MemoryBlockDevice
+    {
+        titanext::Ext4Volume coldVol;
+        TEST_ASSERT(coldVol.mount(memDev, false), "Cold remount fresh Ext4Volume from MemoryBlockDevice");
+        TEST_ASSERT(coldVol.VolumeLabel() == "MemPersist", "Cold remount preserved volume label");
+        TEST_ASSERT(coldVol.FreeBlocks() == expectedFreeBlocks, "Cold remount preserved exact free block count");
+        TEST_ASSERT(coldVol.FreeInodes() == expectedFreeInodes, "Cold remount preserved exact free inode count");
+
+        // Verify deleted & old renamed paths do NOT exist
+        TEST_ASSERT(!coldVol.exists("/alpha/temp_del.bin"), "Deleted file absent after cold remount");
+        TEST_ASSERT(!coldVol.exists("/alpha/temp_dir"), "Removed dir absent after cold remount");
+        TEST_ASSERT(!coldVol.exists("/alpha/beta/gamma"), "Old moved dir path absent after cold remount");
+        TEST_ASSERT(!coldVol.exists("/alpha/beta/gamma/deep.txt"), "Old moved file path absent after cold remount");
+
+        // Verify moved directory '..' points to /archive!
+        uint32_t archiveIno = 0;
+        TEST_ASSERT(coldVol.ResolvePath("/archive", archiveIno), "Resolve /archive");
+        std::vector<titanext::DirEntryInfo> gammaEnts;
+        TEST_ASSERT(coldVol.listDirectory("/archive/gamma_moved", gammaEnts), "listDirectory /archive/gamma_moved");
+        bool dotDotMatchesArchive = false;
+        for (const auto& e : gammaEnts) {
+            if (e.name == ".." && e.inodeNumber == archiveIno) dotDotMatchesArchive = true;
+        }
+        TEST_ASSERT(dotDotMatchesArchive, "Moved directory '..' updated cleanly to new parent /archive");
+
+        // Verify every file's exact bytes & inode metadata
+        std::vector<uint8_t> buf;
+        TEST_ASSERT(coldVol.readFile("/alpha/empty.dat", buf) && buf.empty(), "Empty file 0 bytes after cold remount");
+
+        TEST_ASSERT(coldVol.readFile("/alpha/hello.txt", buf) &&
+                    std::string(buf.begin(), buf.end()) == expectedSmall,
+                    "Overwritten small file matches bit-for-bit after cold remount");
+
+        TEST_ASSERT(coldVol.readFile("/archive/moved_deep.txt", buf) &&
+                    std::string(buf.begin(), buf.end()) == expectedDeep,
+                    "Renamed nested file matches bit-for-bit after cold remount");
+
+        TEST_ASSERT(coldVol.readFile("/alpha/large_96k.bin", buf) && buf == expectedLarge96k,
+                    "Contiguous 96 KiB (>64 KiB) file matches bit-for-bit after cold remount");
+
+        TEST_ASSERT(coldVol.readFile("/alpha/frag_a.bin", buf) && buf == expectedFragA,
+                    "Depth-1 multi-extent 80 KiB frag_a.bin matches bit-for-bit after cold remount");
+
+        TEST_ASSERT(coldVol.readFile("/alpha/frag_b.bin", buf) && buf == expectedFragBTrunc,
+                    "Truncated 20000-byte frag_b.bin matches bit-for-bit after cold remount");
+
+        titanext::Ext4Inode st{};
+        TEST_ASSERT(coldVol.stat("/alpha/frag_a.bin", st) && st.IsRegularFile() &&
+                    st.FileSize() == expectedFragA.size() && st.i_links_count == 1 && st.i_mtime > 0,
+                    "Cold-remounted inode metadata accurate");
+
+        titanext::ScrubReport postRep{};
+        TEST_ASSERT(coldVol.check(postRep) && postRep.isClean && postRep.errorsDetected == 0,
+                    "Post-cold-remount check() reports 0 errors on MemoryBlockDevice");
+        coldVol.unmount();
+    }
+}
+
+void TestColdRemountAndMultiSessionFileDevice() {
+    std::cout << "\n=== TestColdRemountAndMultiSessionFileDevice ===\n";
+
+    fs::path tempDir = fs::temp_directory_path() / "titanext_multisession_test";
+    fs::create_directories(tempDir);
+    fs::path imgPath = tempDir / "persistent_3sessions.img";
+
+    const auto s1Blob80k = MakeDeterministicPattern(81920, 0x12);
+    const auto s2Append32k = MakeDeterministicPattern(32768, 0x34);
+    std::vector<uint8_t> combined112k = s1Blob80k;
+    combined112k.insert(combined112k.end(), s2Append32k.begin(), s2Append32k.end());
+    const std::vector<uint8_t> s3Trunc70k(combined112k.begin(), combined112k.begin() + 70000);
+    const auto s3Final68k = MakeDeterministicPattern(69632, 0x67);
+
+    uint64_t finalExpectedFreeBlocks = 0;
+    uint32_t finalExpectedFreeInodes = 0;
+
+    // Session 1: Create fresh FileBlockDevice, format, populate initial tree
+    {
+        auto fdev = titanext::FileBlockDevice::CreateFresh(imgPath.string(), 20ULL * 1024 * 1024, 4096);
+        TEST_ASSERT(fdev && fdev->isOnline(), "Session 1: FileBlockDevice 20 MiB created on disk");
+
+        titanext::Ext4Volume vol;
+        TEST_ASSERT(vol.format(fdev, "FilePersist"), "Session 1: format Ext4Volume on FileBlockDevice");
+        TEST_ASSERT(vol.mkdir("/docs"), "Session 1: mkdir /docs");
+        TEST_ASSERT(vol.mkdir("/data"), "Session 1: mkdir /data");
+        TEST_ASSERT(vol.mkdir("/staging"), "Session 1: mkdir /staging");
+
+        TEST_ASSERT(vol.writeFile("/docs/v1.txt", std::string("Session 1 content")), "Session 1: write /docs/v1.txt");
+        TEST_ASSERT(vol.writeFile("/data/blob.bin", std::span<const uint8_t>(s1Blob80k)), "Session 1: write 80 KiB blob");
+        TEST_ASSERT(vol.writeFile("/staging/move_me.txt", std::string("Moved in Session 2")), "Session 1: write move_me.txt");
+        TEST_ASSERT(vol.writeFile("/staging/del_me.bin", std::span<const uint8_t>(s2Append32k)), "Session 1: write del_me.bin");
+
+        vol.unmount();
+        fdev->close();
+    }
+
+    // Session 2 (Cold Remount #1): Verify Session 1 + overwrite, append >100 KiB, rename, delete, rmdir
+    {
+        auto fdev = titanext::FileBlockDevice::OpenExisting(imgPath.string(), false, 4096);
+        TEST_ASSERT(fdev && fdev->isOnline(), "Session 2: reopened FileBlockDevice from disk");
+
+        titanext::Ext4Volume vol;
+        TEST_ASSERT(vol.mount(fdev, false), "Session 2: cold remount #1 succeeded");
+        TEST_ASSERT(vol.VolumeLabel() == "FilePersist", "Session 2: label persisted");
+
+        std::vector<uint8_t> buf;
+        TEST_ASSERT(vol.readFile("/data/blob.bin", buf) && buf == s1Blob80k,
+                    "Session 2: 80 KiB blob persisted identically from Session 1");
+
+        TEST_ASSERT(vol.writeFile("/docs/v1.txt", std::string("Session 2 overwritten content!")),
+                    "Session 2: overwrite /docs/v1.txt");
+        TEST_ASSERT(vol.writeFile("/data/blob.bin", s1Blob80k.size(), std::span<const uint8_t>(s2Append32k), false),
+                    "Session 2: append 32 KiB to /data/blob.bin (now 112 KiB)");
+        TEST_ASSERT(vol.rename("/staging/move_me.txt", "/docs/moved.txt"), "Session 2: rename move_me.txt -> /docs/moved.txt");
+        TEST_ASSERT(vol.deleteFile("/staging/del_me.bin"), "Session 2: delete /staging/del_me.bin");
+        TEST_ASSERT(vol.rmdir("/staging"), "Session 2: rmdir /staging");
+        TEST_ASSERT(vol.mkdir("/session2"), "Session 2: mkdir /session2");
+        TEST_ASSERT(vol.writeFile("/session2/audit.log", std::string("session2-ok")), "Session 2: write audit.log");
+
+        vol.unmount();
+        fdev->close();
+    }
+
+    // Session 3 (Cold Remount #2): Verify Session 2 + truncate + write another >64 KiB file
+    {
+        auto fdev = titanext::FileBlockDevice::OpenExisting(imgPath.string(), false, 4096);
+        TEST_ASSERT(fdev && fdev->isOnline(), "Session 3: reopened FileBlockDevice from disk");
+
+        titanext::Ext4Volume vol;
+        TEST_ASSERT(vol.mount(fdev, false), "Session 3: cold remount #2 succeeded");
+
+        std::vector<uint8_t> buf;
+        TEST_ASSERT(vol.readFile("/data/blob.bin", buf) && buf == combined112k,
+                    "Session 3: 112 KiB appended blob persisted identically across remount");
+        TEST_ASSERT(!vol.exists("/staging"), "Session 3: removed /staging still absent");
+
+        TEST_ASSERT(vol.truncate("/data/blob.bin", 70000), "Session 3: truncate /data/blob.bin to 70000 bytes");
+        TEST_ASSERT(vol.mkdir("/session3"), "Session 3: mkdir /session3");
+        TEST_ASSERT(vol.writeFile("/session3/final_68k.bin", std::span<const uint8_t>(s3Final68k)),
+                    "Session 3: write 68 KiB final_68k.bin");
+
+        titanext::ScrubReport rep{};
+        TEST_ASSERT(vol.check(rep) && rep.isClean && rep.errorsDetected == 0,
+                    "Session 3: check() clean before final unmount");
+        finalExpectedFreeBlocks = vol.FreeBlocks();
+        finalExpectedFreeInodes = vol.FreeInodes();
+
+        vol.unmount();
+        fdev->close();
+    }
+
+    // Session 4 (Cold Remount #3 — Read-Only Final Verification)
+    {
+        auto fdev = titanext::FileBlockDevice::OpenExisting(imgPath.string(), true, 4096);
+        TEST_ASSERT(fdev && fdev->isOnline(), "Session 4 (Cold Remount #3): reopened read-only FileBlockDevice");
+
+        titanext::Ext4Volume vol;
+        TEST_ASSERT(vol.mount(fdev, true), "Session 4 (Cold Remount #3): read-only mount succeeded");
+        TEST_ASSERT(vol.FreeBlocks() == finalExpectedFreeBlocks && vol.FreeInodes() == finalExpectedFreeInodes,
+                    "Cold Remount #3: exact free blocks and inodes match");
+
+        std::vector<uint8_t> buf;
+        TEST_ASSERT(vol.readFile("/docs/v1.txt", buf) &&
+                    std::string(buf.begin(), buf.end()) == "Session 2 overwritten content!",
+                    "Cold Remount #3: /docs/v1.txt exact bytes verified");
+        TEST_ASSERT(vol.readFile("/docs/moved.txt", buf) &&
+                    std::string(buf.begin(), buf.end()) == "Moved in Session 2",
+                    "Cold Remount #3: /docs/moved.txt exact bytes verified");
+        TEST_ASSERT(vol.readFile("/session2/audit.log", buf) &&
+                    std::string(buf.begin(), buf.end()) == "session2-ok",
+                    "Cold Remount #3: /session2/audit.log exact bytes verified");
+        TEST_ASSERT(vol.readFile("/data/blob.bin", buf) && buf == s3Trunc70k,
+                    "Cold Remount #3: truncated 70000-byte /data/blob.bin exact bytes verified");
+        TEST_ASSERT(vol.readFile("/session3/final_68k.bin", buf) && buf == s3Final68k,
+                    "Cold Remount #3: 68 KiB /session3/final_68k.bin exact bytes verified");
+
+        titanext::ScrubReport rep{};
+        TEST_ASSERT(vol.check(rep) && rep.isClean && rep.errorsDetected == 0,
+                    "Cold Remount #3: full on-disk fsck/check() reports 0 errors");
+
+        vol.unmount();
+        fdev->close();
+    }
+
+    fs::remove_all(tempDir);
+}
+
+void TestBitRotDetectionAndBackupSuperblockFallback() {
+    std::cout << "\n=== TestBitRotDetectionAndBackupSuperblockFallback ===\n";
+
+    // Part A: Raw 1-bit disk corruption detection across data, inode, dir, external extent, GDT, and Primary SB
+    {
+        auto memDev = titanext::MemoryBlockDevice::CreateWithSize(16ULL * 1024 * 1024, 4096, "BitRotDisk");
+        titanext::Ext4Volume vol;
+        TEST_ASSERT(vol.format(memDev, "BitRotVol"), "Format BitRotVol");
+        TEST_ASSERT(vol.mkdir("/dir1"), "mkdir /dir1");
+
+        const auto payload = MakeDeterministicPattern(16384, 0x42);
+        TEST_ASSERT(vol.writeFile("/dir1/payload.bin", std::span<const uint8_t>(payload)), "write /dir1/payload.bin");
+
+        // Create depth-1 fragmented file so we can test external extent block CRC32C bit-rot too!
+        const auto fragA = MakeDeterministicPattern(81920, 0xA1);
+        const auto fragB = MakeDeterministicPattern(81920, 0xB2);
+        TEST_ASSERT(vol.createFile("/dir1/multi_a.bin"), "create multi_a.bin");
+        TEST_ASSERT(vol.createFile("/dir1/multi_b.bin"), "create multi_b.bin");
+        for (size_t i = 0; i < 5; ++i) {
+            const size_t off = i * 16384;
+            TEST_ASSERT(vol.writeFile("/dir1/multi_a.bin", off, std::span<const uint8_t>(fragA.data() + off, 16384), false),
+                        "interleaved write multi_a");
+            TEST_ASSERT(vol.writeFile("/dir1/multi_b.bin", off, std::span<const uint8_t>(fragB.data() + off, 16384), false),
+                        "interleaved write multi_b");
+        }
+
+        titanext::ScrubReport baseRep{};
+        TEST_ASSERT(vol.check(baseRep) && baseRep.isClean && baseRep.errorsDetected == 0,
+                    "Baseline check() clean before bit-rot injection");
+
+        // Locate physical blocks of payload.bin, dir1, and multi_a.bin's external extent block
+        uint32_t payloadInoNum = 0;
+        titanext::Ext4Inode payloadIno{};
+        TEST_ASSERT(vol.stat("/dir1/payload.bin", payloadIno, &payloadInoNum), "stat payload.bin");
+        std::vector<titanext::FileExtentMapping> payloadMaps;
+        TEST_ASSERT(vol.ResolveExtents(payloadIno, payloadMaps) && !payloadMaps.empty(), "ResolveExtents payload.bin");
+        const uint64_t payloadDataByteOff = payloadMaps[0].physicalBlock * 4096ULL + 123ULL;
+
+        // 1. Raw 1-bit flip in file DATA block
+        TEST_ASSERT(memDev->flipBit(payloadDataByteOff, 0x04), "Inject 1-bit flip in file data block");
+        {
+            titanext::ScrubReport rep{};
+            TEST_ASSERT(vol.check(rep) && !rep.isClean && rep.dataChecksumErrors >= 1,
+                        "check() detects raw 1-bit bit-rot in file data block via user.crc32c");
+        }
+        memDev->flipBit(payloadDataByteOff, 0x04); // Restore
+
+        // 2. Raw 1-bit flip in INODE table entry (Group 0 itable starts at block 5)
+        const uint64_t payloadInodeByteOff = 5ULL * 4096ULL + static_cast<uint64_t>(payloadInoNum - 1) * 256ULL + 4ULL;
+        TEST_ASSERT(memDev->flipBit(payloadInodeByteOff, 0x01), "Inject 1-bit flip in inode");
+        {
+            titanext::ScrubReport rep{};
+            TEST_ASSERT(vol.check(rep) && !rep.isClean && rep.inodeErrors >= 1,
+                        "check() detects raw 1-bit bit-rot in inode metadata via i_checksum CRC32C");
+        }
+        memDev->flipBit(payloadInodeByteOff, 0x01); // Restore
+
+        // 3. Raw 1-bit flip in DIRECTORY block padding (caught purely by Ext4DirEntryTail CRC32C!)
+        titanext::Ext4Inode dir1Ino{};
+        TEST_ASSERT(vol.stat("/dir1", dir1Ino), "stat /dir1");
+        std::vector<titanext::FileExtentMapping> dir1Maps;
+        TEST_ASSERT(vol.ResolveExtents(dir1Ino, dir1Maps) && !dir1Maps.empty(), "ResolveExtents /dir1");
+        const uint64_t dir1PadByteOff = dir1Maps[0].physicalBlock * 4096ULL + 4000ULL;
+        TEST_ASSERT(memDev->flipBit(dir1PadByteOff, 0x80), "Inject 1-bit flip in directory block");
+        {
+            titanext::ScrubReport rep{};
+            TEST_ASSERT(vol.check(rep) && !rep.isClean && rep.directoryErrors >= 1,
+                        "check() detects raw 1-bit bit-rot in directory block via Ext4DirEntryTail CRC32C");
+        }
+        memDev->flipBit(dir1PadByteOff, 0x80); // Restore
+
+        // 4. Raw 1-bit flip in EXTERNAL EXTENT TREE block (depth-1 leaf block!)
+        titanext::Ext4Inode multiIno{};
+        TEST_ASSERT(vol.stat("/dir1/multi_a.bin", multiIno), "stat /dir1/multi_a.bin");
+        titanext::Ext4ExtentIdx extIdx{};
+        std::memcpy(&extIdx, multiIno.i_block + sizeof(titanext::Ext4ExtentHeader), sizeof(extIdx));
+        const uint64_t extTreeByteOff = extIdx.LeafBlock() * 4096ULL + 3500ULL;
+        TEST_ASSERT(memDev->flipBit(extTreeByteOff, 0x02), "Inject 1-bit flip in external extent tree block");
+        {
+            titanext::ScrubReport rep{};
+            TEST_ASSERT(vol.check(rep) && !rep.isClean && rep.extentErrors >= 1,
+                        "check() detects raw 1-bit bit-rot in depth-1 extent block via Ext4ExtentTail CRC32C");
+        }
+        memDev->flipBit(extTreeByteOff, 0x02); // Restore
+
+        // 5. Raw 1-bit flip in Block Group Descriptor Table (Block 1)
+        const uint64_t gdtByteOff = 1ULL * 4096ULL + 60ULL; // bg_reserved inside Group 0 descriptor
+        TEST_ASSERT(memDev->flipBit(gdtByteOff, 0x01), "Inject 1-bit flip in BGDT");
+        {
+            titanext::ScrubReport rep{};
+            TEST_ASSERT(vol.check(rep) && !rep.isClean && rep.gdtErrors >= 1,
+                        "check() detects raw 1-bit bit-rot in BGDT via bg_checksum CRC32C");
+        }
+        memDev->flipBit(gdtByteOff, 0x01); // Restore
+
+        // 6. Raw 1-bit flip in PRIMARY SUPERBLOCK (offset 1024 + volume_name; magic 0xEF53 still intact!)
+        const uint64_t primarySbByteOff = 1024ULL + offsetof(titanext::Ext4SuperBlock, s_volume_name);
+        TEST_ASSERT(memDev->flipBit(primarySbByteOff, 0x01), "Inject 1-bit flip in Primary Superblock at offset 1024");
+        {
+            titanext::ScrubReport rep{};
+            TEST_ASSERT(vol.check(rep) && !rep.isClean && rep.superblockErrors >= 1,
+                        "check() detects raw 1-bit bit-rot in Primary Superblock via s_checksum CRC32C");
+        }
+        vol.unmount();
+
+        // Inject 1-bit flip in Primary Superblock on the unmounted disk to test cold-remount backup fallback
+        TEST_ASSERT(memDev->flipBit(primarySbByteOff, 0x01),
+                    "Inject 1-bit bit-rot in Primary Superblock on unmounted disk");
+
+        // 7. Cold-remount with corrupted Primary Superblock -> automatic fallback to Backup Superblock!
+        {
+            titanext::Ext4Volume recovered;
+            TEST_ASSERT(recovered.mount(memDev, false),
+                        "Cold remount succeeded automatically via Backup Superblock fallback!");
+            TEST_ASSERT(recovered.UsedBackupSuperblock(),
+                        "Volume reports UsedBackupSuperblock() == true");
+            TEST_ASSERT(recovered.VolumeLabel() == "BitRotVol",
+                        "Backup Superblock preserved uncorrupted volume label");
+
+            std::vector<uint8_t> readBack;
+            TEST_ASSERT(recovered.readFile("/dir1/payload.bin", readBack) && readBack == payload,
+                        "File data readable identically after Backup Superblock fallback");
+
+            // Repair primary superblock from backup via check(..., repair=true)
+            titanext::ScrubReport repairRep{};
+            TEST_ASSERT(recovered.check(repairRep, true) && repairRep.superblockErrors == 1 &&
+                        repairRep.errorsRepaired == 1 && repairRep.isClean,
+                        "check(repair=true) repaired corrupted Primary Superblock from Backup Superblock");
+            recovered.unmount();
+        }
+
+        // 8. Cold-remount after repair -> mounts directly from Primary Superblock with 0 errors!
+        {
+            titanext::Ext4Volume healthy;
+            TEST_ASSERT(healthy.mount(memDev, true), "Cold remount after SB repair succeeded");
+            TEST_ASSERT(!healthy.UsedBackupSuperblock(), "Repaired Primary Superblock loads directly");
+            titanext::ScrubReport finalRep{};
+            TEST_ASSERT(healthy.check(finalRep) && finalRep.isClean && finalRep.errorsDetected == 0,
+                        "Post-repair check() reports 0 errors");
+            healthy.unmount();
+        }
+    }
+
+    // Part B: Multi-Group 144 MiB FileBlockDevice SPARSE_SUPER Group 1 Backup Superblock Fallback
+    {
+        fs::path tempDir = fs::temp_directory_path() / "titanext_multigroup_backup_sb";
+        fs::create_directories(tempDir);
+        fs::path imgPath = tempDir / "sparse_backup_144mb.img";
+
+        {
+            auto fdev = titanext::FileBlockDevice::CreateFresh(imgPath.string(), 144ULL * 1024 * 1024, 4096);
+            TEST_ASSERT(fdev && fdev->isOnline(), "Create 144 MiB FileBlockDevice");
+            titanext::Ext4Volume vol;
+            TEST_ASSERT(vol.format(fdev, "SparseBak"), "Format 144 MiB multi-group volume");
+            TEST_ASSERT(vol.writeFile("/multi_group.txt", std::string("Survived total primary SB wipe!")),
+                        "Write file on 144 MiB volume");
+            vol.unmount();
+
+            // Completely zero Primary Superblock at offset 1024 directly on disk!
+            std::vector<uint8_t> zeros(1024, 0);
+            TEST_ASSERT(fdev->writeBytes(1024, zeros.size(), zeros.data()) && fdev->flush(),
+                        "Wipe Primary Superblock at byte offset 1024");
+            fdev->close();
+        }
+
+        {
+            auto fdev = titanext::FileBlockDevice::OpenExisting(imgPath.string(), false, 4096);
+            titanext::Ext4Volume vol;
+            TEST_ASSERT(vol.mount(fdev, false), "Cold remount 144 MiB volume via SPARSE_SUPER Group 1 backup SB");
+            TEST_ASSERT(vol.UsedBackupSuperblock() && vol.BackupSuperblockOffset() == 32768ULL * 4096ULL,
+                        "Recovered specifically from SPARSE_SUPER Group 1 backup superblock (block 32768)");
+            std::vector<uint8_t> buf;
+            TEST_ASSERT(vol.readFile("/multi_group.txt", buf) &&
+                        std::string(buf.begin(), buf.end()) == "Survived total primary SB wipe!",
+                        "File data intact after SPARSE_SUPER Group 1 backup SB recovery");
+
+            titanext::ScrubReport rep{};
+            TEST_ASSERT(vol.check(rep, true) && rep.errorsRepaired >= 1 && rep.isClean,
+                        "Repaired 144 MiB Primary Superblock from Group 1 SPARSE_SUPER backup");
+            vol.unmount();
+            fdev->close();
+        }
+
+        fs::remove_all(tempDir);
+    }
+}
+
+void TestJbd2JournalCommitCrashReplayAndTornTx() {
+    std::cout << "\n=== TestJbd2JournalCommitCrashReplayAndTornTx ===\n";
+
+    // Part A: JBD2 Transaction Commit + Sudden Power Loss + Automatic Crash Replay on Cold Remount
+    {
+        fs::path tempDir = fs::temp_directory_path() / "titanext_jbd2_test";
+        fs::create_directories(tempDir);
+        fs::path imgPath = tempDir / "jbd2_crash_replay.img";
+
+        const auto recoveredPayload = MakeDeterministicPattern(24576, 0xC3); // 24 KiB
+
+        // Step 1: Format + baseline clean checkpointed commit
+        {
+            auto fdev = titanext::FileBlockDevice::CreateFresh(imgPath.string(), 16ULL * 1024 * 1024, 4096);
+            titanext::Ext4Volume vol;
+            TEST_ASSERT(vol.format(fdev, "Jbd2Vol", true, true), "Format volume with JBD2 journal");
+            TEST_ASSERT(vol.writeFile("/baseline.txt", std::string("BASELINE_V1")), "Commit baseline.txt cleanly");
+            TEST_ASSERT(!vol.isJournalDirty(), "Journal is clean after normal checkpointed commit");
+
+            // Step 2: Simulate power loss after JBD2 journal commit (BEFORE checkpointing home blocks!)
+            vol.setSimulateCrashBeforeCheckpoint(true);
+            TEST_ASSERT(vol.mkdir("/crash_dir"), "Journal tx #1: mkdir /crash_dir (uncheckpointed)");
+            TEST_ASSERT(vol.writeFile("/crash_dir/recovered.bin", std::span<const uint8_t>(recoveredPayload)),
+                        "Journal tx #2: write 24 KiB /crash_dir/recovered.bin (uncheckpointed)");
+            TEST_ASSERT(vol.writeFile("/baseline.txt", std::string("UPDATED_IN_JBD2")),
+                        "Journal tx #3: overwrite /baseline.txt (uncheckpointed)");
+            TEST_ASSERT(vol.isJournalDirty(), "On-disk JBD2 superblock s_start != 0 (dirty)");
+
+            // Volume destructor drops WITHOUT clean unmount because crash-sim is active!
+            fdev->flush();
+        }
+
+        // Step 3: Mount read-only BEFORE replay to prove home blocks still hold pre-crash state!
+        {
+            auto fdev = titanext::FileBlockDevice::OpenExisting(imgPath.string(), true, 4096);
+            titanext::Ext4Volume roVol;
+            TEST_ASSERT(roVol.mount(fdev, true), "Read-only inspection before replay succeeded");
+            TEST_ASSERT(roVol.isJournalDirty(), "Read-only inspection confirms JBD2 journal is dirty on disk");
+            TEST_ASSERT(!roVol.exists("/crash_dir/recovered.bin"),
+                        "Home blocks do NOT yet contain /crash_dir/recovered.bin prior to replay");
+            std::vector<uint8_t> preBuf;
+            TEST_ASSERT(roVol.readFile("/baseline.txt", preBuf) &&
+                        std::string(preBuf.begin(), preBuf.end()) == "BASELINE_V1",
+                        "Home blocks still hold pre-crash BASELINE_V1 prior to replay");
+            roVol.unmount();
+            fdev->close();
+        }
+
+        // Step 4: Cold RW mount -> automatic JBD2 crash replay recovers ALL 3 committed transactions!
+        {
+            auto fdev = titanext::FileBlockDevice::OpenExisting(imgPath.string(), false, 4096);
+            titanext::Ext4Volume rwVol;
+            TEST_ASSERT(rwVol.mount(fdev, false), "Cold RW mount triggered automatic JBD2 crash recovery");
+
+            const auto& rep = rwVol.LastJournalReplayReport();
+            TEST_ASSERT(rep.journalPresent && rep.wasDirty && !rep.stoppedOnTornTx,
+                        "JBD2 replay report confirms clean recovery of dirty journal");
+            TEST_ASSERT(rep.transactionsReplayed == 3 && rep.blocksReplayed > 0,
+                        "JBD2 replayed exact 3 committed transactions (" +
+                            std::to_string(rep.transactionsReplayed) + " txs, " +
+                            std::to_string(rep.blocksReplayed) + " blocks)");
+            TEST_ASSERT(!rwVol.isJournalDirty(), "JBD2 journal marked clean (s_start == 0) after replay");
+
+            std::vector<uint8_t> buf;
+            TEST_ASSERT(rwVol.readFile("/crash_dir/recovered.bin", buf) && buf == recoveredPayload,
+                        "Recovered /crash_dir/recovered.bin matches exact 24 KiB payload");
+            TEST_ASSERT(rwVol.readFile("/baseline.txt", buf) &&
+                        std::string(buf.begin(), buf.end()) == "UPDATED_IN_JBD2",
+                        "Recovered /baseline.txt holds journaled update UPDATED_IN_JBD2");
+
+            titanext::ScrubReport scrub{};
+            TEST_ASSERT(rwVol.check(scrub) && scrub.isClean && scrub.errorsDetected == 0,
+                        "Post-JBD2-replay check() reports 100% healthy volume with 0 errors");
+
+            rwVol.unmount();
+            fdev->close();
+        }
+
+        // Step 5: Cold remount read-only again to verify replayed state is permanently on disk
+        {
+            auto fdev = titanext::FileBlockDevice::OpenExisting(imgPath.string(), true, 4096);
+            titanext::Ext4Volume verifyVol;
+            TEST_ASSERT(verifyVol.mount(fdev, true), "Post-replay cold read-only mount succeeded");
+            TEST_ASSERT(!verifyVol.isJournalDirty(), "Journal remains clean on subsequent cold mount");
+            std::vector<uint8_t> buf;
+            TEST_ASSERT(verifyVol.readFile("/crash_dir/recovered.bin", buf) && buf == recoveredPayload,
+                        "Replayed file permanently persisted across subsequent cold mount");
+            verifyVol.unmount();
+            fdev->close();
+        }
+
+        fs::remove_all(tempDir);
+    }
+
+    // Part B: Torn / Uncommitted JBD2 Transaction Atomicity Guard
+    {
+        auto memDev = titanext::MemoryBlockDevice::CreateWithSize(16ULL * 1024 * 1024, 4096, "Jbd2TornDisk");
+        uint64_t jnlStartPhys = 0;
+
+        {
+            titanext::Ext4Volume vol;
+            TEST_ASSERT(vol.format(memDev, "TornTxVol", true, true), "Format TornTxVol with JBD2");
+            TEST_ASSERT(vol.writeFile("/safe.txt", std::string("SAFE_COMMITTED")), "Commit /safe.txt cleanly");
+
+            titanext::Ext4Inode jIno{};
+            TEST_ASSERT(vol.ReadInode(titanext::EXT4_JOURNAL_INO, jIno), "Read journal inode #8");
+            std::vector<titanext::FileExtentMapping> jMaps;
+            TEST_ASSERT(vol.ResolveExtents(jIno, jMaps) && !jMaps.empty(), "Resolve journal extents");
+            jnlStartPhys = jMaps[0].physicalBlock;
+
+            // Simulate crash on a new uncheckpointed tx
+            vol.setSimulateCrashBeforeCheckpoint(true);
+            TEST_ASSERT(vol.writeFile("/torn_uncommitted.txt", std::string("SHOULD_NOT_APPEAR")),
+                        "Write uncheckpointed tx for torn-commit test");
+        }
+
+        // Read the dirty transaction sequence from JBD2 superblock and tear THAT transaction's COMMIT block!
+        std::vector<uint8_t> jsbBlk(4096, 0);
+        memDev->readBytes(jnlStartPhys * 4096ULL, 4096, jsbBlk.data());
+        const uint32_t dirtySeq = titanext::ReadBE32(jsbBlk.data() + offsetof(titanext::Jbd2SuperBlock, s_sequence));
+
+        bool corruptedCommitBlock = false;
+        for (uint32_t slot = 1; slot < 64; ++slot) {
+            std::vector<uint8_t> blk(4096, 0);
+            memDev->readBytes((jnlStartPhys + slot) * 4096ULL, 4096, blk.data());
+            if (titanext::ReadBE32(blk.data() + 0) == titanext::JBD2_MAGIC_NUMBER &&
+                titanext::ReadBE32(blk.data() + 4) == titanext::JBD2_COMMIT_BLOCK &&
+                titanext::ReadBE32(blk.data() + 8) == dirtySeq) {
+                // Corrupt commit block CRC32C to simulate a torn commit write!
+                memDev->flipBit((jnlStartPhys + slot) * 4096ULL + offsetof(titanext::Jbd2CommitHeader, h_chksum), 0xFF);
+                corruptedCommitBlock = true;
+                break;
+            }
+        }
+        TEST_ASSERT(corruptedCommitBlock, "Located and tore JBD2_COMMIT_BLOCK in journal ring");
+
+        // Cold RW mount must reject the torn transaction and preserve pre-crash consistent state!
+        {
+            titanext::Ext4Volume vol;
+            TEST_ASSERT(vol.mount(memDev, false), "Cold RW mount with torn JBD2 commit block succeeded safely");
+            const auto& rep = vol.LastJournalReplayReport();
+            TEST_ASSERT(rep.wasDirty && rep.stoppedOnTornTx && rep.transactionsReplayed == 0,
+                        "JBD2 replay rejected torn transaction without applying partial blocks");
+            TEST_ASSERT(!vol.exists("/torn_uncommitted.txt"),
+                        "Torn uncommitted file was NOT applied to filesystem");
+            std::vector<uint8_t> buf;
+            TEST_ASSERT(vol.readFile("/safe.txt", buf) && std::string(buf.begin(), buf.end()) == "SAFE_COMMITTED",
+                        "Pre-crash /safe.txt preserved intact after torn tx rejection");
+
+            titanext::ScrubReport scrub{};
+            TEST_ASSERT(vol.check(scrub) && scrub.isClean && scrub.errorsDetected == 0,
+                        "Filesystem remains 100% consistent after torn JBD2 transaction recovery");
+            vol.unmount();
+        }
+    }
+}
+
 int main() {
     std::cout << "=================================================\n";
     std::cout << "         TitanExt Core Unit Test Battery         \n";
@@ -540,6 +1186,10 @@ int main() {
     TestMultiGroupFormatOver128MB();
     TestExt2Legacy128BInodeIndirectAndSymlink();
     TestUnwrittenExtentAndCorruptionGuards();
+    TestColdRemountPersistenceMemoryDevice();
+    TestColdRemountAndMultiSessionFileDevice();
+    TestBitRotDetectionAndBackupSuperblockFallback();
+    TestJbd2JournalCommitCrashReplayAndTornTx();
 
     std::cout << "\n-------------------------------------------------\n";
     if (g_failures == 0) {

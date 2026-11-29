@@ -1,7 +1,7 @@
 #include "titanext/ext4_engine.hpp"
+#include <iomanip>
 #include <iostream>
 #include <string>
-#include <iomanip>
 
 int main(int argc, char* argv[]) {
     if (argc < 2) {
@@ -37,12 +37,18 @@ int main(int argc, char* argv[]) {
     std::cout << "Volume Label:       " << engine.VolumeLabel() << "\n";
     std::cout << "Filesystem Magic:   0x" << std::hex << sb.s_magic << std::dec << "\n";
     std::cout << "Block Size:         " << engine.BlockSize() << " bytes\n";
-    std::cout << "Total Blocks:       " << ((static_cast<uint64_t>(sb.s_blocks_count_hi) << 32) | sb.s_blocks_count_lo) << "\n";
-    std::cout << "Free Blocks:        " << ((static_cast<uint64_t>(sb.s_free_blocks_count_hi) << 32) | sb.s_free_blocks_count_lo) << "\n";
+    std::cout << "Total Blocks:       " << engine.TotalBlocks() << "\n";
+    std::cout << "Free Blocks:        " << engine.FreeBlocks() << "\n";
     std::cout << "Total Inodes:       " << sb.s_inodes_count << "\n";
-    std::cout << "Free Inodes:        " << sb.s_free_inodes_count << "\n";
+    std::cout << "Free Inodes:        " << engine.FreeInodes() << "\n";
     std::cout << "Block Groups:       " << engine.BlockGroupCount() << "\n";
-    std::cout << "Inode Size:         " << sb.s_inode_size << " bytes\n";
+    std::cout << "Inode Size:         " << engine.InodeSize() << " bytes\n";
+    std::cout << "Metadata CRC32C:    " << (engine.HasMetadataCsum() ? "ENABLED" : "DISABLED") << "\n";
+    std::cout << "JBD2 Journal:       " << (engine.HasJournal() ? "ENABLED (Inode 8)" : "DISABLED") << "\n";
+    if (engine.UsedBackupSuperblock()) {
+        std::cout << "[!] Notice:         Mounted via Backup Superblock at byte offset "
+                  << engine.BackupSuperblockOffset() << "\n";
+    }
     std::cout << "Feature Incompat:   0x" << std::hex << sb.s_feature_incompat << std::dec;
     if (sb.s_feature_incompat & titanext::EXT4_FEATURE_INCOMPAT_EXTENTS) std::cout << " (EXTENTS)";
     if (sb.s_feature_incompat & titanext::EXT4_FEATURE_INCOMPAT_64BIT) std::cout << " (64BIT)";
@@ -50,10 +56,16 @@ int main(int argc, char* argv[]) {
 
     std::cout << "\n--- Performing Integrity & Bit-Rot Scrub ---\n";
     titanext::ScrubReport report{};
-    if (engine.CheckAndScrub(report)) {
+    if (engine.check(report, doRepair)) {
         std::cout << "Blocks Scanned:     " << report.scannedBlocks << "\n";
         std::cout << "Inodes Scanned:     " << report.scannedInodes << "\n";
         std::cout << "Errors Detected:    " << report.errorsDetected << "\n";
+        if (doRepair) {
+            std::cout << "Errors Repaired:    " << report.errorsRepaired << "\n";
+        }
+        for (const auto& f : report.findings) {
+            std::cout << "  [!] " << f << "\n";
+        }
         if (report.isClean) {
             std::cout << "[+] STATUS: VOLUME IS HEALTHY AND CONSISTENT\n";
         } else {

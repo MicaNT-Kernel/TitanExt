@@ -1,30 +1,41 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
-#include <cstring>
 
 namespace titanext {
 
-constexpr uint16_t EXT4_SUPER_MAGIC     = 0xEF53;
-constexpr uint16_t EXT4_EXT_MAGIC       = 0xF30A;
-constexpr uint32_t EXT4_ROOT_INO        = 2;
+constexpr uint16_t EXT4_SUPER_MAGIC         = 0xEF53;
+constexpr uint16_t EXT4_EXT_MAGIC           = 0xF30A;
+constexpr uint32_t EXT4_ROOT_INO            = 2;
+constexpr uint32_t EXT4_JOURNAL_INO         = 8;
 constexpr uint32_t EXT4_GOOD_OLD_INODE_SIZE = 128;
 
+// Superblock filesystem states
+constexpr uint16_t EXT4_VALID_FS = 0x0001;
+constexpr uint16_t EXT4_ERROR_FS = 0x0002;
+
+// Checksum algorithms
+constexpr uint8_t EXT4_CRC32C_CHKSUM = 1;
+
 // Feature Incompat Flags
-constexpr uint32_t EXT4_FEATURE_INCOMPAT_FILETYPE = 0x0002;
-constexpr uint32_t EXT4_FEATURE_INCOMPAT_EXTENTS  = 0x0040;
-constexpr uint32_t EXT4_FEATURE_INCOMPAT_64BIT    = 0x0080;
-constexpr uint32_t EXT4_FEATURE_INCOMPAT_FLEX_BG  = 0x0200;
+constexpr uint32_t EXT4_FEATURE_INCOMPAT_FILETYPE  = 0x0002;
+constexpr uint32_t EXT4_FEATURE_INCOMPAT_RECOVER   = 0x0004;
+constexpr uint32_t EXT4_FEATURE_INCOMPAT_EXTENTS   = 0x0040;
+constexpr uint32_t EXT4_FEATURE_INCOMPAT_64BIT     = 0x0080;
+constexpr uint32_t EXT4_FEATURE_INCOMPAT_FLEX_BG   = 0x0200;
+constexpr uint32_t EXT4_FEATURE_INCOMPAT_CSUM_SEED = 0x2000;
 
 // Feature Compat Flags
 constexpr uint32_t EXT4_FEATURE_COMPAT_HAS_JOURNAL = 0x0004;
 constexpr uint32_t EXT4_FEATURE_COMPAT_DIR_INDEX   = 0x0020;
 
 // Feature Ro Compat Flags
-constexpr uint32_t EXT4_FEATURE_RO_COMPAT_SPARSE_SUPER = 0x0001;
-constexpr uint32_t EXT4_FEATURE_RO_COMPAT_LARGE_FILE   = 0x0002;
+constexpr uint32_t EXT4_FEATURE_RO_COMPAT_SPARSE_SUPER  = 0x0001;
+constexpr uint32_t EXT4_FEATURE_RO_COMPAT_LARGE_FILE    = 0x0002;
 constexpr uint32_t EXT4_FEATURE_RO_COMPAT_METADATA_CSUM = 0x0400;
 
 // Inode flags
@@ -39,6 +50,11 @@ constexpr uint8_t EXT4_FT_BLKDEV   = 4;
 constexpr uint8_t EXT4_FT_FIFO     = 5;
 constexpr uint8_t EXT4_FT_SOCK     = 6;
 constexpr uint8_t EXT4_FT_SYMLINK  = 7;
+constexpr uint8_t EXT4_FT_DIR_CSUM = 0xDE;
+
+// Extended attribute constants (inline ibody xattr)
+constexpr uint32_t EXT4_XATTR_MAGIC      = 0xEA020000U;
+constexpr uint8_t  EXT4_XATTR_INDEX_USER = 1;
 
 // Inode file mode types (POSIX octal)
 constexpr uint16_t EXT4_S_IFMT   = 0170000;
@@ -49,6 +65,60 @@ constexpr uint16_t EXT4_S_IFBLK  = 0060000;
 constexpr uint16_t EXT4_S_IFDIR  = 0040000;
 constexpr uint16_t EXT4_S_IFCHR  = 0020000;
 constexpr uint16_t EXT4_S_IFIFO  = 0010000;
+
+// JBD2 Journal Constants (big-endian on disk per Linux JBD2 specification)
+constexpr uint32_t JBD2_MAGIC_NUMBER             = 0xC03B3998U;
+constexpr uint32_t JBD2_DESCRIPTOR_BLOCK         = 1;
+constexpr uint32_t JBD2_COMMIT_BLOCK             = 2;
+constexpr uint32_t JBD2_SUPERBLOCK_V1            = 3;
+constexpr uint32_t JBD2_SUPERBLOCK_V2            = 4;
+constexpr uint32_t JBD2_REVOKE_BLOCK             = 5;
+
+constexpr uint32_t JBD2_FEATURE_INCOMPAT_REVOKE  = 0x00000001U;
+constexpr uint32_t JBD2_FEATURE_INCOMPAT_64BIT   = 0x00000002U;
+constexpr uint32_t JBD2_FEATURE_INCOMPAT_CSUM_V3 = 0x00000010U;
+
+constexpr uint32_t JBD2_FLAG_ESCAPE              = 1;
+constexpr uint32_t JBD2_FLAG_SAME_UUID           = 2;
+constexpr uint32_t JBD2_FLAG_DELETED             = 4;
+constexpr uint32_t JBD2_FLAG_LAST_TAG            = 8;
+
+constexpr uint8_t  JBD2_CRC32C_CHKSUM            = 4;
+
+// Portable big-endian wire helpers
+inline uint16_t ReadBE16(const uint8_t* p) noexcept {
+    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) |
+                                 static_cast<uint16_t>(p[1]));
+}
+
+inline uint32_t ReadBE32(const uint8_t* p) noexcept {
+    return (static_cast<uint32_t>(p[0]) << 24) |
+           (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8)  |
+           static_cast<uint32_t>(p[3]);
+}
+
+inline uint64_t ReadBE64(const uint8_t* p) noexcept {
+    return (static_cast<uint64_t>(ReadBE32(p)) << 32) |
+           static_cast<uint64_t>(ReadBE32(p + 4));
+}
+
+inline void WriteBE16(uint8_t* p, uint16_t v) noexcept {
+    p[0] = static_cast<uint8_t>((v >> 8) & 0xFFU);
+    p[1] = static_cast<uint8_t>(v & 0xFFU);
+}
+
+inline void WriteBE32(uint8_t* p, uint32_t v) noexcept {
+    p[0] = static_cast<uint8_t>((v >> 24) & 0xFFU);
+    p[1] = static_cast<uint8_t>((v >> 16) & 0xFFU);
+    p[2] = static_cast<uint8_t>((v >> 8) & 0xFFU);
+    p[3] = static_cast<uint8_t>(v & 0xFFU);
+}
+
+inline void WriteBE64(uint8_t* p, uint64_t v) noexcept {
+    WriteBE32(p, static_cast<uint32_t>((v >> 32) & 0xFFFFFFFFULL));
+    WriteBE32(p + 4, static_cast<uint32_t>(v & 0xFFFFFFFFULL));
+}
 
 #pragma pack(push, 1)
 
@@ -154,6 +224,7 @@ struct Ext4SuperBlock {
     uint32_t s_checksum;
 };
 static_assert(sizeof(Ext4SuperBlock) == 1024, "Ext4SuperBlock must be 1024 bytes");
+static_assert(offsetof(Ext4SuperBlock, s_checksum) == 1020, "Ext4SuperBlock::s_checksum must be at offset 1020");
 
 struct Ext4GroupDesc {
     uint32_t bg_block_bitmap_lo;
@@ -183,6 +254,7 @@ struct Ext4GroupDesc {
     uint32_t bg_reserved;
 };
 static_assert(sizeof(Ext4GroupDesc) == 64, "Ext4GroupDesc 64-bit must be 64 bytes");
+static_assert(offsetof(Ext4GroupDesc, bg_checksum) == 30, "Ext4GroupDesc::bg_checksum must be at offset 30");
 
 struct Ext4ExtentHeader {
     uint16_t eh_magic;      // 0xF30A
@@ -204,8 +276,8 @@ struct Ext4Extent {
     }
 
     void SetPhysicalBlock(uint64_t blk) noexcept {
-        ee_start_lo = static_cast<uint32_t>(blk & 0xFFFFFFFF);
-        ee_start_hi = static_cast<uint16_t>((blk >> 32) & 0xFFFF);
+        ee_start_lo = static_cast<uint32_t>(blk & 0xFFFFFFFFULL);
+        ee_start_hi = static_cast<uint16_t>((blk >> 32) & 0xFFFFULL);
     }
 };
 static_assert(sizeof(Ext4Extent) == 12, "Ext4Extent must be 12 bytes");
@@ -219,8 +291,19 @@ struct Ext4ExtentIdx {
     [[nodiscard]] uint64_t LeafBlock() const noexcept {
         return (static_cast<uint64_t>(ei_leaf_hi) << 32) | ei_leaf_lo;
     }
+
+    void SetLeafBlock(uint64_t blk) noexcept {
+        ei_leaf_lo = static_cast<uint32_t>(blk & 0xFFFFFFFFULL);
+        ei_leaf_hi = static_cast<uint16_t>((blk >> 32) & 0xFFFFULL);
+        ei_unused = 0;
+    }
 };
 static_assert(sizeof(Ext4ExtentIdx) == 12, "Ext4ExtentIdx must be 12 bytes");
+
+struct Ext4ExtentTail {
+    uint32_t et_checksum;
+};
+static_assert(sizeof(Ext4ExtentTail) == 4, "Ext4ExtentTail must be 4 bytes");
 
 struct Ext4Inode {
     uint16_t i_mode;
@@ -269,9 +352,9 @@ struct Ext4Inode {
     }
 
     void SetFileSize(uint64_t sz) noexcept {
-        i_size_lo = static_cast<uint32_t>(sz & 0xFFFFFFFF);
+        i_size_lo = static_cast<uint32_t>(sz & 0xFFFFFFFFULL);
         if (IsRegularFile()) {
-            i_size_high = static_cast<uint32_t>((sz >> 32) & 0xFFFFFFFF);
+            i_size_high = static_cast<uint32_t>((sz >> 32) & 0xFFFFFFFFULL);
         } else {
             i_size_high = 0;
         }
@@ -294,6 +377,9 @@ struct Ext4Inode {
     }
 };
 static_assert(sizeof(Ext4Inode) == 256, "Ext4Inode must be 256 bytes");
+static_assert(offsetof(Ext4Inode, i_checksum_lo) == 124, "Ext4Inode::i_checksum_lo must be at offset 124");
+static_assert(offsetof(Ext4Inode, i_extra_isize) == 128, "Ext4Inode::i_extra_isize must be at offset 128");
+static_assert(offsetof(Ext4Inode, i_checksum_hi) == 130, "Ext4Inode::i_checksum_hi must be at offset 130");
 
 struct Ext4DirEntry2 {
     uint32_t inode;
@@ -302,6 +388,95 @@ struct Ext4DirEntry2 {
     uint8_t  file_type;
     char     name[255];
 };
+
+struct Ext4DirEntryTail {
+    uint32_t det_reserved_zero1; // 0
+    uint16_t det_rec_len;        // 12
+    uint8_t  det_reserved_zero2; // 0
+    uint8_t  det_reserved_ft;    // 0xDE (EXT4_FT_DIR_CSUM)
+    uint32_t det_checksum;       // CRC32C checksum
+};
+static_assert(sizeof(Ext4DirEntryTail) == 12, "Ext4DirEntryTail must be 12 bytes");
+
+struct Ext4XattrIbodyHeader {
+    uint32_t h_magic; // EXT4_XATTR_MAGIC (0xEA020000)
+};
+static_assert(sizeof(Ext4XattrIbodyHeader) == 4, "Ext4XattrIbodyHeader must be 4 bytes");
+
+struct Ext4XattrEntry {
+    uint8_t  e_name_len;
+    uint8_t  e_name_index;
+    uint16_t e_value_offs;
+    uint32_t e_value_inum;
+    uint32_t e_value_size;
+    uint32_t e_hash;
+};
+static_assert(sizeof(Ext4XattrEntry) == 16, "Ext4XattrEntry must be 16 bytes");
+
+// JBD2 On-Disk Wire Structures (all multi-byte fields stored big-endian)
+struct Jbd2Header {
+    uint32_t h_magic;
+    uint32_t h_blocktype;
+    uint32_t h_sequence;
+};
+static_assert(sizeof(Jbd2Header) == 12, "Jbd2Header must be 12 bytes");
+
+struct Jbd2SuperBlock {
+    Jbd2Header s_header;
+    uint32_t   s_blocksize;
+    uint32_t   s_maxlen;
+    uint32_t   s_first;
+    uint32_t   s_sequence;
+    uint32_t   s_start;
+    uint32_t   s_errno;
+    uint32_t   s_feature_compat;
+    uint32_t   s_feature_incompat;
+    uint32_t   s_feature_ro_compat;
+    uint8_t    s_uuid[16];
+    uint32_t   s_nr_users;
+    uint32_t   s_dynsuper;
+    uint32_t   s_max_transaction;
+    uint32_t   s_max_trans_data;
+    uint8_t    s_checksum_type;
+    uint8_t    s_padding2[3];
+    uint32_t   s_num_fc_blks;
+    uint32_t   s_head;
+    uint32_t   s_padding[40];
+    uint32_t   s_checksum;
+    uint8_t    s_users[768];
+};
+static_assert(sizeof(Jbd2SuperBlock) == 1024, "Jbd2SuperBlock must be 1024 bytes");
+static_assert(offsetof(Jbd2SuperBlock, s_checksum) == 252, "Jbd2SuperBlock::s_checksum must be at offset 252");
+
+struct Jbd2BlockTag3 {
+    uint32_t t_blocknr;
+    uint32_t t_flags;
+    uint32_t t_blocknr_high;
+    uint32_t t_checksum;
+};
+static_assert(sizeof(Jbd2BlockTag3) == 16, "Jbd2BlockTag3 must be 16 bytes");
+
+struct Jbd2BlockTail {
+    uint32_t t_checksum;
+};
+static_assert(sizeof(Jbd2BlockTail) == 4, "Jbd2BlockTail must be 4 bytes");
+
+struct Jbd2CommitHeader {
+    Jbd2Header h_header;
+    uint8_t    h_chksum_type;
+    uint8_t    h_chksum_size;
+    uint8_t    h_padding[2];
+    uint32_t   h_chksum[8];
+    uint64_t   h_commit_sec;
+    uint32_t   h_commit_nsec;
+};
+static_assert(sizeof(Jbd2CommitHeader) == 60, "Jbd2CommitHeader must be 60 bytes");
+
+struct Jbd2RevokeHeader {
+    Jbd2Header r_header;
+    uint32_t   r_count;
+};
+static_assert(sizeof(Jbd2RevokeHeader) == 16, "Jbd2RevokeHeader must be 16 bytes");
 
 #pragma pack(pop)
 
@@ -319,6 +494,15 @@ struct FileExtentMapping {
     uint64_t physicalBlock{0};
     uint16_t blockCount{0};
     bool     unwritten{false};
+};
+
+struct JournalReplayReport {
+    bool     journalPresent{false};
+    bool     wasDirty{false};
+    uint32_t transactionsReplayed{0};
+    uint64_t blocksReplayed{0};
+    uint32_t lastSequence{0};
+    bool     stoppedOnTornTx{false};
 };
 
 } // namespace titanext
