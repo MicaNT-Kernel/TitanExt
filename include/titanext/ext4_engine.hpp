@@ -71,6 +71,17 @@ public:
         return isPowerOf(group, 3) || isPowerOf(group, 5) || isPowerOf(group, 7);
     }
 
+    static bool GroupHasSuperBlockBackup(const Ext4SuperBlock& sb, uint32_t group) noexcept {
+        if (group == 0) return true;
+        if ((sb.s_feature_ro_compat & EXT4_FEATURE_RO_COMPAT_SPARSE_SUPER2) != 0) {
+            return (sb.s_backup_bgs[0] == group) || (sb.s_backup_bgs[1] == group);
+        }
+        if ((sb.s_feature_ro_compat & EXT4_FEATURE_RO_COMPAT_SPARSE_SUPER) != 0) {
+            return GroupHasSuperBlockBackup(group);
+        }
+        return true;
+    }
+
     static uint32_t ComputeUuidSeed(const Ext4SuperBlock& sb) noexcept {
         if ((sb.s_feature_incompat & EXT4_FEATURE_INCOMPAT_CSUM_SEED) != 0) {
             return sb.s_checksum_seed;
@@ -563,9 +574,8 @@ public:
         sb.s_journal_inum = enableJournal ? EXT4_JOURNAL_INO : 0U;
 
         std::memcpy(sb.s_uuid, fsUuid, 16);
-        if (enableJournal) {
-            std::memcpy(sb.s_journal_uuid, jnlUuid, 16);
-        }
+        // Note: s_journal_uuid is only populated for external journals (s_journal_inum == 0).
+        // For internal journals (Inode 8), keep sb.s_journal_uuid zeroed per Linux ext4/e2fsck spec.
 
         const size_t copyLabelLen = std::min<size_t>(label.size(), sizeof(sb.s_volume_name) - 1);
         std::memset(sb.s_volume_name, 0, sizeof(sb.s_volume_name));
@@ -1888,7 +1898,7 @@ private:
             }
         } else if (groupCount > 1) {
             for (uint32_t g = 1; g < groupCount; ++g) {
-                if (!GroupHasSuperBlockBackup(g)) continue;
+                if (!GroupHasSuperBlockBackup(sb_, g)) continue;
                 const uint64_t blkNum = static_cast<uint64_t>(sb_.s_first_data_block) +
                                         static_cast<uint64_t>(g) * sb_.s_blocks_per_group;
                 if (blkNum >= totalBlocks_) continue;
@@ -1933,7 +1943,7 @@ private:
             }
         } else if (groupCount > 1) {
             for (uint32_t g = 1; g < groupCount; ++g) {
-                if (!GroupHasSuperBlockBackup(g)) continue;
+                if (!GroupHasSuperBlockBackup(sb_, g)) continue;
                 const uint64_t bakBlk = static_cast<uint64_t>(sb_.s_first_data_block) +
                                         static_cast<uint64_t>(g) * sb_.s_blocks_per_group;
                 if (bakBlk >= totalBlocks_) continue;
@@ -2105,7 +2115,14 @@ private:
             const uint64_t bmpBlk = GroupBlockBitmapBlock(g);
 
             std::vector<uint8_t> bmpPeek;
-            if (!TxPeekBlockLocked(tx, bmpBlk, bmpPeek)) continue;
+            if ((gd.bg_flags & EXT4_BG_BLOCK_UNINIT) != 0) {
+                bmpPeek.assign(blockSize_, 0);
+                for (uint32_t bit = blocksInGroup; bit < blockSize_ * 8U; ++bit) {
+                    bmpPeek[bit / 8U] |= static_cast<uint8_t>(1U << (bit % 8U));
+                }
+            } else if (!TxPeekBlockLocked(tx, bmpBlk, bmpPeek)) {
+                continue;
+            }
 
             for (uint32_t bit = 0; bit < blocksInGroup; ++bit) {
                 const size_t byteIdx = bit / 8;
@@ -2113,6 +2130,10 @@ private:
                 if ((bmpPeek[byteIdx] & mask) == 0) {
                     auto* bmp = TxEditBlockLocked(tx, bmpBlk);
                     if (!bmp) return false;
+                    if ((gd.bg_flags & EXT4_BG_BLOCK_UNINIT) != 0) {
+                        *bmp = bmpPeek;
+                        gd.bg_flags &= static_cast<uint16_t>(~EXT4_BG_BLOCK_UNINIT);
+                    }
                     (*bmp)[byteIdx] |= mask;
 
                     if (HasMetadataCsum()) {
@@ -2182,7 +2203,14 @@ private:
 
             const uint64_t bmpBlk = GroupInodeBitmapBlock(g);
             std::vector<uint8_t> bmpPeek;
-            if (!TxPeekBlockLocked(tx, bmpBlk, bmpPeek)) continue;
+            if ((gd.bg_flags & EXT4_BG_INODE_UNINIT) != 0) {
+                bmpPeek.assign(blockSize_, 0);
+                for (uint32_t bit = sb_.s_inodes_per_group; bit < blockSize_ * 8U; ++bit) {
+                    bmpPeek[bit / 8U] |= static_cast<uint8_t>(1U << (bit % 8U));
+                }
+            } else if (!TxPeekBlockLocked(tx, bmpBlk, bmpPeek)) {
+                continue;
+            }
 
             const uint32_t startBit = (g == 0 && sb_.s_first_ino > 1) ? (sb_.s_first_ino - 1) : 0U;
             for (uint32_t bit = startBit; bit < sb_.s_inodes_per_group; ++bit) {
@@ -2191,6 +2219,10 @@ private:
                 if ((bmpPeek[byteIdx] & mask) == 0) {
                     auto* bmp = TxEditBlockLocked(tx, bmpBlk);
                     if (!bmp) return false;
+                    if ((gd.bg_flags & EXT4_BG_INODE_UNINIT) != 0) {
+                        *bmp = bmpPeek;
+                        gd.bg_flags &= static_cast<uint16_t>(~EXT4_BG_INODE_UNINIT);
+                    }
                     (*bmp)[byteIdx] |= mask;
 
                     if (HasMetadataCsum()) {
@@ -3510,8 +3542,19 @@ private:
                 }
             }
         } else if (groupCount > 1) {
+            const bool sparseSuper2 = (activeSb.s_feature_ro_compat & EXT4_FEATURE_RO_COMPAT_SPARSE_SUPER2) != 0;
+            const bool sparseSuper = (activeSb.s_feature_ro_compat & EXT4_FEATURE_RO_COMPAT_SPARSE_SUPER) != 0;
+            auto groupHasBackupSb = [&](uint32_t g) noexcept -> bool {
+                if (sparseSuper2) {
+                    return (activeSb.s_backup_bgs[0] == g) || (activeSb.s_backup_bgs[1] == g);
+                }
+                if (sparseSuper) {
+                    return GroupHasSuperBlockBackup(g);
+                }
+                return true;
+            };
             for (uint32_t g = 1; g < groupCount; ++g) {
-                if (!GroupHasSuperBlockBackup(g)) continue;
+                if (!groupHasBackupSb(g)) continue;
                 const uint64_t bakBlk = static_cast<uint64_t>(activeSb.s_first_data_block) +
                                         static_cast<uint64_t>(g) * activeSb.s_blocks_per_group;
                 if (bakBlk >= totalBlocks_) continue;
@@ -3587,8 +3630,12 @@ private:
             const uint32_t blocksInGroup = static_cast<uint32_t>(
                 std::min<uint64_t>(activeSb.s_blocks_per_group, totalBlocks_ - groupStart));
 
-            // Block bitmap check
-            if (!ReadBlockRawDirectLocked(bBmp, groupBlockBitmaps[g])) {
+            // Block bitmap check (honor EXT4_BG_BLOCK_UNINIT on real mkfs.ext4 multi-group volumes)
+            const bool blockBmpUninit = (gd.bg_flags & EXT4_BG_BLOCK_UNINIT) != 0;
+            if (blockBmpUninit) {
+                groupBlockBitmaps[g].assign(blockSize_, 0);
+                sumFreeBlocks += GroupFreeBlocks(gd);
+            } else if (!ReadBlockRawDirectLocked(bBmp, groupBlockBitmaps[g])) {
                 recordError(report.bitmapErrors, "Failed to read block bitmap for group " + std::to_string(g));
             } else {
                 report.scannedBlocks++;
@@ -3614,8 +3661,16 @@ private:
                 sumFreeBlocks += gdFreeBlks;
             }
 
-            // Inode bitmap check
-            if (!ReadBlockRawDirectLocked(iBmp, groupInodeBitmaps[g])) {
+            // Inode bitmap check (honor EXT4_BG_INODE_UNINIT on real mkfs.ext4 multi-group volumes)
+            const bool inodeBmpUninit = (gd.bg_flags & EXT4_BG_INODE_UNINIT) != 0;
+            if (inodeBmpUninit) {
+                groupInodeBitmaps[g].assign(blockSize_, 0);
+                const uint32_t gdFreeInos = GroupFreeInodes(gd);
+                if (gdFreeInos != activeSb.s_inodes_per_group) {
+                    recordError(report.bitmapErrors, "Group " + std::to_string(g) + " uninit inode group free count mismatch");
+                }
+                sumFreeInodes += gdFreeInos;
+            } else if (!ReadBlockRawDirectLocked(iBmp, groupInodeBitmaps[g])) {
                 recordError(report.bitmapErrors, "Failed to read inode bitmap for group " + std::to_string(g));
             } else {
                 report.scannedBlocks++;
@@ -3814,13 +3869,64 @@ private:
                         continue;
                     }
 
-                    if (hasCsum) {
-                        bool hasTail = false;
-                        if (!VerifyDirBlockTailChecksum(seed, ino, inode.i_generation, dirBlk, &hasTail)) {
-                            recordError(report.directoryErrors,
-                                        "Directory inode " + std::to_string(ino) + " block " +
-                                            std::to_string(phys) + " CRC32C checksum mismatch");
+                    // Detect HTree (dir_index) internal/root index blocks when EXT4_INDEX_FL is set:
+                    // Block 0 (dx_root) has "." (rec_len=12) + ".." (rec_len=blockSize-12);
+                    // internal dx_node blocks have fake entry inode=0, rec_len=blockSize.
+                    bool isHtreeIndexBlock = false;
+                    if ((inode.i_flags & EXT4_INDEX_FL) != 0 && dirBlk.size() >= 32) {
+                        uint32_t firstIno = 0;
+                        uint16_t firstRecLen = 0;
+                        std::memcpy(&firstIno, dirBlk.data() + 0, sizeof(firstIno));
+                        std::memcpy(&firstRecLen, dirBlk.data() + 4, sizeof(firstRecLen));
+                        if (lb == 0 && firstRecLen == 12) {
+                            uint16_t secondRecLen = 0;
+                            std::memcpy(&secondRecLen, dirBlk.data() + 12 + 4, sizeof(secondRecLen));
+                            if (secondRecLen == static_cast<uint16_t>(blockSize_ - 12)) {
+                                isHtreeIndexBlock = true;
+                            }
+                        } else if (lb > 0 && firstIno == 0 && firstRecLen == static_cast<uint16_t>(blockSize_)) {
+                            isHtreeIndexBlock = true;
                         }
+                    }
+
+                    if (hasCsum) {
+                        if (isHtreeIndexBlock) {
+                            // Verify dx_tail checksum per Linux ext4_dx_csum_verify
+                            const size_t entriesOff = (lb == 0) ? 32U : 8U;
+                            if (entriesOff + 8 <= dirBlk.size()) {
+                                uint16_t limit = 0;
+                                uint16_t count = 0;
+                                std::memcpy(&limit, dirBlk.data() + entriesOff, sizeof(limit));
+                                std::memcpy(&count, dirBlk.data() + entriesOff + 2, sizeof(count));
+                                const size_t tailOff = entriesOff + static_cast<size_t>(limit) * 8U;
+                                if (count <= limit && tailOff + 8 <= dirBlk.size()) {
+                                    uint32_t storedDxCsum = 0;
+                                    std::memcpy(&storedDxCsum, dirBlk.data() + tailOff + 4, sizeof(storedDxCsum));
+                                    uint32_t crc = ComputeInodeSeed(seed, ino, inode.i_generation);
+                                    crc = Crc32c::UpdateRaw(crc, std::span<const uint8_t>(dirBlk.data(), entriesOff + static_cast<size_t>(count) * 8U));
+                                    // Hash dx_tail with dt_checksum zeroed (8 bytes: dt_reserved=0, dt_checksum=0)
+                                    uint8_t tailZero[8]{};
+                                    std::memcpy(tailZero, dirBlk.data() + tailOff, 4);
+                                    crc = Crc32c::UpdateRaw(crc, std::span<const uint8_t>(tailZero, 8));
+                                    if (crc != storedDxCsum) {
+                                        recordError(report.directoryErrors,
+                                                    "HTree directory inode " + std::to_string(ino) + " block " +
+                                                        std::to_string(phys) + " dx_tail CRC32C mismatch");
+                                    }
+                                }
+                            }
+                        } else {
+                            bool hasTail = false;
+                            if (!VerifyDirBlockTailChecksum(seed, ino, inode.i_generation, dirBlk, &hasTail)) {
+                                recordError(report.directoryErrors,
+                                            "Directory inode " + std::to_string(ino) + " block " +
+                                                std::to_string(phys) + " CRC32C checksum mismatch");
+                            }
+                        }
+                    }
+
+                    if (isHtreeIndexBlock) {
+                        continue;
                     }
 
                     const size_t usableLimit = hasCsum ? (blockSize_ - sizeof(Ext4DirEntryTail)) : blockSize_;

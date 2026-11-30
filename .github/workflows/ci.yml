@@ -96,3 +96,85 @@ jobs:
           ./build/titanext_tests
           ./build/titanext_format test_vol.img --size 64
           ./build/titanext_check test_vol.img
+
+  asan-ubsan-and-mkfs-interop:
+    name: ASan + UBSan & Real mkfs.ext4/ext2 Interop (Ubuntu)
+    runs-on: ubuntu-latest
+    needs: clean-room-audit
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Toolchain & e2fsprogs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-13 e2fsprogs
+
+      - name: Configure & Build (ASan + UBSan)
+        run: |
+          cmake -B build-san \
+            -DCMAKE_CXX_COMPILER=g++-13 \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build-san -j"$(nproc)"
+
+      - name: Run Unit Test Battery under ASan + UBSan
+        env:
+          ASAN_OPTIONS: "detect_leaks=1:abort_on_error=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          ctest --test-dir build-san --output-on-failure
+          ./build-san/titanext_tests
+
+      - name: Real Linux mkfs.ext4 & mkfs.ext2 Golden-Image Interop Verification
+        env:
+          ASAN_OPTIONS: "detect_leaks=1:abort_on_error=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          set -euo pipefail
+          export PATH="/usr/sbin:/sbin:$PATH"
+          WORK="$(mktemp -d)"
+          trap 'rm -rf "$WORK"' EXIT
+
+          mkdir -p "$WORK/staging/docs/nested" "$WORK/staging/bin"
+          printf 'Hello from real Linux mkfs.ext4 golden image!\n' > "$WORK/staging/docs/hello.txt"
+          printf 'Deeply nested ext4 byte-for-byte verification payload.\n' > "$WORK/staging/docs/nested/deep.txt"
+          : > "$WORK/staging/docs/empty.dat"
+          dd if=/dev/urandom of="$WORK/staging/bin/random_72k.bin" bs=1024 count=72 status=none
+
+          # 1. Single-group 32 MiB ext4 with metadata_csum + JBD2
+          truncate -s 32M "$WORK/golden_ext4.img"
+          mkfs.ext4 -F -b 4096 -L "GoldenExt4" -d "$WORK/staging" "$WORK/golden_ext4.img"
+          ./build-san/titanext_check "$WORK/golden_ext4.img" --tree --verify-dir "$WORK/staging"
+
+          # Verify SHA-256 byte-for-byte via --cat
+          SHA_HOST="$(sha256sum "$WORK/staging/bin/random_72k.bin" | awk '{print $1}')"
+          SHA_IMG="$(./build-san/titanext_check "$WORK/golden_ext4.img" --cat /bin/random_72k.bin | sha256sum | awk '{print $1}')"
+          echo "SHA256 /bin/random_72k.bin host=$SHA_HOST img=$SHA_IMG"
+          test "$SHA_HOST" = "$SHA_IMG"
+
+          SHA_DEEP_HOST="$(sha256sum "$WORK/staging/docs/nested/deep.txt" | awk '{print $1}')"
+          SHA_DEEP_IMG="$(./build-san/titanext_check "$WORK/golden_ext4.img" --cat /docs/nested/deep.txt | sha256sum | awk '{print $1}')"
+          test "$SHA_DEEP_HOST" = "$SHA_DEEP_IMG"
+
+          # 2. Classic 16 MiB ext2 (indirect block pointers, no metadata_csum)
+          truncate -s 16M "$WORK/golden_ext2.img"
+          mkfs.ext2 -F -b 4096 -L "GoldenExt2" -d "$WORK/staging" "$WORK/golden_ext2.img"
+          ./build-san/titanext_check "$WORK/golden_ext2.img" --verify-dir "$WORK/staging"
+
+          # 3. Multi-group 144 MiB ext4 (exercises BG_INODE_UNINIT / multi-group BGDT + backup SB)
+          truncate -s 144M "$WORK/golden_ext4_mg.img"
+          mkfs.ext4 -F -b 4096 -L "MultiExt4" -d "$WORK/staging" "$WORK/golden_ext4_mg.img"
+          ./build-san/titanext_check "$WORK/golden_ext4_mg.img" --verify-dir "$WORK/staging"
+
+          # 4. 48 MiB ext4 with 150-file HTree indexed directory
+          mkdir -p "$WORK/staging_htree/many"
+          for i in $(seq -w 1 150); do
+            printf 'htree-file-%s\n' "$i" > "$WORK/staging_htree/many/entry_${i}.txt"
+          done
+          truncate -s 48M "$WORK/golden_ext4_htree.img"
+          mkfs.ext4 -F -b 4096 -L "HTreeExt4" -d "$WORK/staging_htree" "$WORK/golden_ext4_htree.img"
+          ./build-san/titanext_check "$WORK/golden_ext4_htree.img" --verify-dir "$WORK/staging_htree"

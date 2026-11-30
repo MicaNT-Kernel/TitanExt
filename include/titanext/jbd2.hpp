@@ -34,7 +34,10 @@ public:
     }
 
     static uint32_t ComputeSuperBlockChecksum(const std::vector<uint8_t>& jsbBlock) {
-        std::vector<uint8_t> tmp = jsbBlock;
+        // Per Linux JBD2 specification (jbd2_superblock_csum), CRC32C covers exactly
+        // sizeof(Jbd2SuperBlock) == 1024 bytes with s_checksum zeroed.
+        const size_t csumLen = std::min<size_t>(jsbBlock.size(), sizeof(Jbd2SuperBlock));
+        std::vector<uint8_t> tmp(jsbBlock.begin(), jsbBlock.begin() + static_cast<ptrdiff_t>(csumLen));
         constexpr size_t csumOff = offsetof(Jbd2SuperBlock, s_checksum);
         if (tmp.size() >= csumOff + 4) {
             std::memset(tmp.data() + csumOff, 0, 4);

@@ -36,9 +36,16 @@ constexpr uint32_t EXT4_FEATURE_COMPAT_DIR_INDEX   = 0x0020;
 // Feature Ro Compat Flags
 constexpr uint32_t EXT4_FEATURE_RO_COMPAT_SPARSE_SUPER  = 0x0001;
 constexpr uint32_t EXT4_FEATURE_RO_COMPAT_LARGE_FILE    = 0x0002;
+constexpr uint32_t EXT4_FEATURE_RO_COMPAT_SPARSE_SUPER2 = 0x0200;
 constexpr uint32_t EXT4_FEATURE_RO_COMPAT_METADATA_CSUM = 0x0400;
 
+// Block Group Descriptor flags (bg_flags)
+constexpr uint16_t EXT4_BG_INODE_UNINIT = 0x0001;
+constexpr uint16_t EXT4_BG_BLOCK_UNINIT = 0x0002;
+constexpr uint16_t EXT4_BG_INODE_ZEROED = 0x0004;
+
 // Inode flags
+constexpr uint32_t EXT4_INDEX_FL   = 0x00001000;
 constexpr uint32_t EXT4_EXTENTS_FL = 0x00080000;
 
 // File types in dir entry
