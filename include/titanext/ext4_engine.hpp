@@ -1639,6 +1639,10 @@ private:
         if (sb.s_blocks_per_group == 0 || sb.s_inodes_per_group == 0 || sb.s_inodes_count == 0) {
             return false;
         }
+        // Each group's block and inode bitmaps are single-block bitmaps (max blkSz * 8 bits)
+        if (sb.s_blocks_per_group > blkSz * 8U || sb.s_inodes_per_group > blkSz * 8U) {
+            return false;
+        }
 
         uint16_t inoSz = static_cast<uint16_t>(EXT4_GOOD_OLD_INODE_SIZE);
         if (sb.s_rev_level != 0) {
@@ -1660,7 +1664,7 @@ private:
         }
 
         const uint64_t effectiveBlocks = totBlks - sb.s_first_data_block;
-        const uint64_t groupCount64 = (effectiveBlocks + sb.s_blocks_per_group - 1) / sb.s_blocks_per_group;
+        const uint64_t groupCount64 = ((effectiveBlocks - 1ULL) / sb.s_blocks_per_group) + 1ULL;
         if (groupCount64 == 0 || groupCount64 > MAX_GROUP_COUNT) return false;
 
         size_t descSz = 32;
@@ -2080,11 +2084,11 @@ private:
         if (!gdtBlk) return false;
         std::memcpy(gdtBlk->data() + inBlkOff, &gd, copyBytes);
 
-        // Keep multi-group SPARSE_SUPER backup GDT copies synchronized
+        // Keep multi-group backup GDT copies synchronized (respecting SPARSE_SUPER & SPARSE_SUPER2)
         const uint32_t groupCount = static_cast<uint32_t>(groupDescriptors_.size());
         if (groupCount > 1) {
             for (uint32_t g = 1; g < groupCount; ++g) {
-                if (!GroupHasSuperBlockBackup(g)) continue;
+                if (!GroupHasSuperBlockBackup(sb_, g)) continue;
                 const uint64_t bakGdtBlk = static_cast<uint64_t>(sb_.s_first_data_block) +
                                            static_cast<uint64_t>(g) * sb_.s_blocks_per_group +
                                            1ULL + blkOff;
@@ -2126,6 +2130,7 @@ private:
 
             for (uint32_t bit = 0; bit < blocksInGroup; ++bit) {
                 const size_t byteIdx = bit / 8;
+                if (byteIdx >= bmpPeek.size()) break;
                 const uint8_t mask = static_cast<uint8_t>(1U << (bit % 8));
                 if ((bmpPeek[byteIdx] & mask) == 0) {
                     auto* bmp = TxEditBlockLocked(tx, bmpBlk);
@@ -2215,6 +2220,7 @@ private:
             const uint32_t startBit = (g == 0 && sb_.s_first_ino > 1) ? (sb_.s_first_ino - 1) : 0U;
             for (uint32_t bit = startBit; bit < sb_.s_inodes_per_group; ++bit) {
                 const size_t byteIdx = bit / 8;
+                if (byteIdx >= bmpPeek.size()) break;
                 const uint8_t mask = static_cast<uint8_t>(1U << (bit % 8));
                 if ((bmpPeek[byteIdx] & mask) == 0) {
                     auto* bmp = TxEditBlockLocked(tx, bmpBlk);
@@ -2365,10 +2371,6 @@ private:
         const uint32_t index = (ino - 1) % sb_.s_inodes_per_group;
         if (group >= groupDescriptors_.size()) return false;
 
-        if (HasMetadataCsum()) {
-            ApplyInodeChecksum(csumSeed_, ino, inode, inodeSize_);
-        }
-
         const uint64_t itblBlk = GroupInodeTableBlock(group);
         const uint64_t byteOffInTable = static_cast<uint64_t>(index) * inodeSize_;
         const uint64_t targetBlk = itblBlk + (byteOffInTable / blockSize_);
@@ -2376,8 +2378,24 @@ private:
 
         auto* blkBuf = TxEditBlockLocked(tx, targetBlk);
         if (!blkBuf || offInBlk + inodeSize_ > blkBuf->size()) return false;
+        if (HasMetadataCsum() && inodeSize_ > EXT4_GOOD_OLD_INODE_SIZE && inode.i_extra_isize < 32) {
+            inode.i_extra_isize = 32;
+        }
         std::memset(blkBuf->data() + offInBlk, 0, inodeSize_);
         std::memcpy(blkBuf->data() + offInBlk, &inode, std::min<size_t>(inodeSize_, sizeof(Ext4Inode)));
+        if (HasMetadataCsum()) {
+            const uint32_t crc = ComputeInodeChecksum(csumSeed_, ino, blkBuf->data() + offInBlk, inodeSize_);
+            inode.i_checksum_lo = static_cast<uint16_t>(crc & 0xFFFFU);
+            std::memcpy(blkBuf->data() + offInBlk + offsetof(Ext4Inode, i_checksum_lo),
+                        &inode.i_checksum_lo, sizeof(inode.i_checksum_lo));
+            if (inodeSize_ > EXT4_GOOD_OLD_INODE_SIZE &&
+                static_cast<size_t>(EXT4_GOOD_OLD_INODE_SIZE) + inode.i_extra_isize >=
+                    offsetof(Ext4Inode, i_checksum_hi) + 2) {
+                inode.i_checksum_hi = static_cast<uint16_t>((crc >> 16) & 0xFFFFU);
+                std::memcpy(blkBuf->data() + offInBlk + offsetof(Ext4Inode, i_checksum_hi),
+                            &inode.i_checksum_hi, sizeof(inode.i_checksum_hi));
+            }
+        }
         return true;
     }
 
@@ -2406,9 +2424,11 @@ private:
 
         constexpr size_t maxInlineEntries =
             (sizeof(inode.i_block) - sizeof(Ext4ExtentHeader)) / sizeof(Ext4Extent);
+        std::unordered_set<uint64_t> visitedTreeBlocks;
         return TraverseExtentTreeExLocked(tx, inode.i_block, sizeof(inode.i_block), maxInlineEntries,
                                           hdr.eh_depth, outMappings, outExternalTreeBlocks,
-                                          verifyExternalCsums, inoForCsum, inode.i_generation, outCsumErrors);
+                                          visitedTreeBlocks, verifyExternalCsums, inoForCsum,
+                                          inode.i_generation, outCsumErrors);
     }
 
     bool TraverseExtentTreeExLocked(const MetadataTx* tx,
@@ -2418,6 +2438,7 @@ private:
                                     uint16_t expectedDepth,
                                     std::vector<FileExtentMapping>& outMappings,
                                     std::vector<uint64_t>* outExternalTreeBlocks,
+                                    std::unordered_set<uint64_t>& visitedTreeBlocks,
                                     bool verifyExternalCsums,
                                     uint32_t inoForCsum,
                                     uint32_t genForCsum,
@@ -2446,6 +2467,10 @@ private:
                 }
                 m.physicalBlock = ext.PhysicalBlock();
                 if (m.blockCount > 0) {
+                    if (totalBlocks_ > 0 &&
+                        (m.physicalBlock >= totalBlocks_ || m.blockCount > totalBlocks_ - m.physicalBlock)) {
+                        return false;
+                    }
                     outMappings.push_back(m);
                 }
             }
@@ -2463,6 +2488,12 @@ private:
             std::memcpy(&idx, nodeBuf + sizeof(Ext4ExtentHeader) + static_cast<size_t>(i) * sizeof(Ext4ExtentIdx),
                         sizeof(idx));
             const uint64_t childBlkNum = idx.LeafBlock();
+            if (childBlkNum == 0 || (totalBlocks_ > 0 && childBlkNum >= totalBlocks_)) {
+                return false;
+            }
+            if (!visitedTreeBlocks.insert(childBlkNum).second) {
+                return false; // Duplicate or cyclic extent tree block reference
+            }
             if (outExternalTreeBlocks) {
                 outExternalTreeBlocks->push_back(childBlkNum);
             }
@@ -2480,8 +2511,8 @@ private:
 
             if (!TraverseExtentTreeExLocked(tx, childBlock.data(), childBlock.size(), maxExternalEntries,
                                             static_cast<uint16_t>(expectedDepth - 1), outMappings,
-                                            outExternalTreeBlocks, verifyExternalCsums, inoForCsum,
-                                            genForCsum, outCsumErrors)) {
+                                            outExternalTreeBlocks, visitedTreeBlocks, verifyExternalCsums,
+                                            inoForCsum, genForCsum, outCsumErrors)) {
                 return false;
             }
         }
@@ -2492,13 +2523,19 @@ private:
                                          uint32_t logicalBlock,
                                          uint64_t& outPhys,
                                          bool& outUnwritten) noexcept {
-        for (const auto& m : extents) {
-            const uint64_t mEnd = static_cast<uint64_t>(m.logicalBlock) + m.blockCount;
-            if (logicalBlock >= m.logicalBlock && logicalBlock < mEnd) {
-                outPhys = m.physicalBlock + (logicalBlock - m.logicalBlock);
-                outUnwritten = m.unwritten;
-                return true;
-            }
+        if (extents.empty()) return false;
+        auto it = std::upper_bound(
+            extents.begin(), extents.end(), logicalBlock,
+            [](uint32_t target, const FileExtentMapping& m) noexcept {
+                return target < m.logicalBlock;
+            });
+        if (it == extents.begin()) return false;
+        --it;
+        const uint64_t mEnd = static_cast<uint64_t>(it->logicalBlock) + it->blockCount;
+        if (logicalBlock >= it->logicalBlock && logicalBlock < mEnd) {
+            outPhys = it->physicalBlock + (logicalBlock - it->logicalBlock);
+            outUnwritten = it->unwritten;
+            return true;
         }
         return false;
     }
@@ -2627,45 +2664,45 @@ private:
             return true;
         }
 
-        // Depth 1 (external leaf extent blocks, up to 4 * 340 = 1360 non-contiguous extents)
+        // Multi-level external extent tree (eh_depth >= 1, bottom-up up to MAX_EXTENT_DEPTH)
         const size_t tailBytes = HasMetadataCsum() ? sizeof(Ext4ExtentTail) : 0;
-        const size_t maxPerLeaf = (blockSize_ - sizeof(Ext4ExtentHeader) - tailBytes) / sizeof(Ext4Extent);
-        if (maxPerLeaf == 0) return false;
-        const size_t numLeaves = (extents.size() + maxPerLeaf - 1) / maxPerLeaf;
-        if (numLeaves > 4) return false;
+        const size_t maxPerNode = (blockSize_ - sizeof(Ext4ExtentHeader) - tailBytes) / sizeof(Ext4Extent);
+        if (maxPerNode == 0) return false;
 
-        std::vector<uint64_t> leafBlocks;
-        leafBlocks.reserve(numLeaves);
-        for (size_t l = 0; l < numLeaves; ++l) {
-            if (l < oldExternalBlocks.size()) {
-                leafBlocks.push_back(oldExternalBlocks[l]);
+        size_t reuseIdx = 0;
+        std::vector<uint64_t> usedExternalBlocks;
+        auto acquireExternalBlock = [&](uint64_t& outBlk) -> bool {
+            if (reuseIdx < oldExternalBlocks.size()) {
+                outBlk = oldExternalBlocks[reuseIdx++];
             } else {
-                uint64_t newExtBlk = 0;
-                if (!AllocateBlockLocked(tx, newExtBlk)) return false;
-                leafBlocks.push_back(newExtBlk);
+                if (!AllocateBlockLocked(tx, outBlk)) return false;
             }
-        }
-        for (size_t l = numLeaves; l < oldExternalBlocks.size(); ++l) {
-            if (!FreeBlockLocked(tx, oldExternalBlocks[l])) return false;
-        }
+            usedExternalBlocks.push_back(outBlk);
+            return true;
+        };
 
-        Ext4ExtentHeader rootHdr{};
-        rootHdr.eh_magic = EXT4_EXT_MAGIC;
-        rootHdr.eh_entries = static_cast<uint16_t>(numLeaves);
-        rootHdr.eh_max = 4;
-        rootHdr.eh_depth = 1;
-        rootHdr.eh_generation = inode.i_generation;
-        std::memcpy(inode.i_block, &rootHdr, sizeof(rootHdr));
+        struct LevelRef {
+            uint32_t firstLogical{0};
+            uint64_t physBlock{0};
+        };
+
+        // Level 0: pack all extents into leaf extent blocks (eh_depth = 0)
+        std::vector<LevelRef> currentLevel;
+        const size_t numLeaves = (extents.size() + maxPerNode - 1) / maxPerNode;
+        currentLevel.reserve(numLeaves);
 
         size_t cursor = 0;
         for (size_t l = 0; l < numLeaves; ++l) {
-            const size_t count = std::min<size_t>(maxPerLeaf, extents.size() - cursor);
+            uint64_t leafBlk = 0;
+            if (!acquireExternalBlock(leafBlk)) return false;
+
+            const size_t count = std::min<size_t>(maxPerNode, extents.size() - cursor);
             std::vector<uint8_t> leafBuf(blockSize_, 0);
 
             Ext4ExtentHeader lHdr{};
             lHdr.eh_magic = EXT4_EXT_MAGIC;
             lHdr.eh_entries = static_cast<uint16_t>(count);
-            lHdr.eh_max = static_cast<uint16_t>(maxPerLeaf);
+            lHdr.eh_max = static_cast<uint16_t>(maxPerNode);
             lHdr.eh_depth = 0;
             lHdr.eh_generation = inode.i_generation;
             std::memcpy(leafBuf.data(), &lHdr, sizeof(lHdr));
@@ -2682,16 +2719,79 @@ private:
             if (HasMetadataCsum()) {
                 ApplyExtentBlockTailChecksum(csumSeed_, ino, inode.i_generation, leafBuf);
             }
-            tx.stagedBlocks[leafBlocks[l]] = std::move(leafBuf);
+            tx.stagedBlocks[leafBlk] = std::move(leafBuf);
 
-            Ext4ExtentIdx idx{};
-            idx.ei_block = extents[cursor].logicalBlock;
-            idx.SetLeafBlock(leafBlocks[l]);
-            std::memcpy(inode.i_block + sizeof(Ext4ExtentHeader) + l * sizeof(Ext4ExtentIdx), &idx, sizeof(idx));
+            currentLevel.push_back({extents[cursor].logicalBlock, leafBlk});
             cursor += count;
         }
 
-        const uint64_t sectors = (totalDataBlocks + leafBlocks.size()) * (blockSize_ / 512U);
+        // Build internal index levels (eh_depth = 1, 2, ...) until <= 4 root entries remain
+        uint16_t nodeDepth = 0;
+        while (currentLevel.size() > 4) {
+            nodeDepth++;
+            if (static_cast<uint32_t>(nodeDepth) + 1U > MAX_EXTENT_DEPTH) {
+                return false;
+            }
+            const size_t numParents = (currentLevel.size() + maxPerNode - 1) / maxPerNode;
+            std::vector<LevelRef> nextLevel;
+            nextLevel.reserve(numParents);
+
+            size_t lvlCursor = 0;
+            for (size_t p = 0; p < numParents; ++p) {
+                uint64_t idxBlk = 0;
+                if (!acquireExternalBlock(idxBlk)) return false;
+
+                const size_t count = std::min<size_t>(maxPerNode, currentLevel.size() - lvlCursor);
+                std::vector<uint8_t> idxBuf(blockSize_, 0);
+
+                Ext4ExtentHeader iHdr{};
+                iHdr.eh_magic = EXT4_EXT_MAGIC;
+                iHdr.eh_entries = static_cast<uint16_t>(count);
+                iHdr.eh_max = static_cast<uint16_t>(maxPerNode);
+                iHdr.eh_depth = nodeDepth;
+                iHdr.eh_generation = inode.i_generation;
+                std::memcpy(idxBuf.data(), &iHdr, sizeof(iHdr));
+
+                for (size_t i = 0; i < count; ++i) {
+                    Ext4ExtentIdx idx{};
+                    idx.ei_block = currentLevel[lvlCursor + i].firstLogical;
+                    idx.SetLeafBlock(currentLevel[lvlCursor + i].physBlock);
+                    std::memcpy(idxBuf.data() + sizeof(Ext4ExtentHeader) + i * sizeof(Ext4ExtentIdx),
+                                &idx, sizeof(idx));
+                }
+
+                if (HasMetadataCsum()) {
+                    ApplyExtentBlockTailChecksum(csumSeed_, ino, inode.i_generation, idxBuf);
+                }
+                tx.stagedBlocks[idxBlk] = std::move(idxBuf);
+
+                nextLevel.push_back({currentLevel[lvlCursor].firstLogical, idxBlk});
+                lvlCursor += count;
+            }
+            currentLevel = std::move(nextLevel);
+        }
+
+        // Reclaim any leftover external extent blocks when tree shrank
+        for (size_t l = reuseIdx; l < oldExternalBlocks.size(); ++l) {
+            if (!FreeBlockLocked(tx, oldExternalBlocks[l])) return false;
+        }
+
+        Ext4ExtentHeader rootHdr{};
+        rootHdr.eh_magic = EXT4_EXT_MAGIC;
+        rootHdr.eh_entries = static_cast<uint16_t>(currentLevel.size());
+        rootHdr.eh_max = 4;
+        rootHdr.eh_depth = static_cast<uint16_t>(nodeDepth + 1U);
+        rootHdr.eh_generation = inode.i_generation;
+        std::memcpy(inode.i_block, &rootHdr, sizeof(rootHdr));
+
+        for (size_t i = 0; i < currentLevel.size(); ++i) {
+            Ext4ExtentIdx idx{};
+            idx.ei_block = currentLevel[i].firstLogical;
+            idx.SetLeafBlock(currentLevel[i].physBlock);
+            std::memcpy(inode.i_block + sizeof(Ext4ExtentHeader) + i * sizeof(Ext4ExtentIdx), &idx, sizeof(idx));
+        }
+
+        const uint64_t sectors = (totalDataBlocks + usedExternalBlocks.size()) * (blockSize_ / 512U);
         inode.i_blocks_lo = static_cast<uint32_t>(sectors & 0xFFFFFFFFULL);
         inode.i_osd2_blocks_high = static_cast<uint16_t>((sectors >> 32) & 0xFFFFU);
         return true;
@@ -2872,7 +2972,7 @@ private:
 
         // If shrinking via whole-file overwrite, trim trailing blocks beyond finalSize
         if (truncateToEnd && finalSize < oldSize) {
-            const uint64_t keepBlocks = (finalSize + blockSize_ - 1) / blockSize_;
+            const uint64_t keepBlocks = (finalSize / blockSize_) + ((finalSize % blockSize_) != 0 ? 1ULL : 0ULL);
             const size_t tailOff = static_cast<size_t>(finalSize % blockSize_);
 
             if (tailOff != 0 && keepBlocks > 0) {
@@ -2883,7 +2983,16 @@ private:
                     std::vector<uint8_t> blkBuf(blockSize_, 0);
                     if (device_->readBytes(phys * static_cast<uint64_t>(blockSize_), blockSize_, blkBuf.data())) {
                         std::memset(blkBuf.data() + tailOff, 0, blockSize_ - tailOff);
-                        device_->writeBytes(phys * static_cast<uint64_t>(blockSize_), blockSize_, blkBuf.data());
+                        uint64_t writePhys = phys;
+                        uint64_t cowPhys = 0;
+                        if (journal_ && journal_->IsLoaded() && AllocateBlockLocked(tx, cowPhys)) {
+                            writePhys = cowPhys;
+                            InsertExtentBlockMapping(extents, lastLogical, writePhys);
+                            if (!FreeBlockLocked(tx, phys)) return false;
+                        }
+                        if (!device_->writeBytes(writePhys * static_cast<uint64_t>(blockSize_), blockSize_, blkBuf.data())) {
+                            return false;
+                        }
                     }
                 }
             }
@@ -2937,7 +3046,7 @@ private:
 
         const uint64_t oldSize = inode.FileSize();
         if (newSize < oldSize) {
-            const uint64_t keepBlocks = (newSize + blockSize_ - 1) / blockSize_;
+            const uint64_t keepBlocks = (newSize / blockSize_) + ((newSize % blockSize_) != 0 ? 1ULL : 0ULL);
             const size_t tailOff = static_cast<size_t>(newSize % blockSize_);
 
             if (tailOff != 0 && keepBlocks > 0) {
@@ -2950,7 +3059,14 @@ private:
                         return false;
                     }
                     std::memset(blkBuf.data() + tailOff, 0, blockSize_ - tailOff);
-                    if (!device_->writeBytes(phys * static_cast<uint64_t>(blockSize_), blockSize_, blkBuf.data())) {
+                    uint64_t writePhys = phys;
+                    uint64_t cowPhys = 0;
+                    if (journal_ && journal_->IsLoaded() && AllocateBlockLocked(tx, cowPhys)) {
+                        writePhys = cowPhys;
+                        InsertExtentBlockMapping(extents, lastLogical, writePhys);
+                        if (!FreeBlockLocked(tx, phys)) return false;
+                    }
+                    if (!device_->writeBytes(writePhys * static_cast<uint64_t>(blockSize_), blockSize_, blkBuf.data())) {
                         return false;
                     }
                 }
@@ -3043,12 +3159,14 @@ private:
                     if (!blk) return false;
                     const uint16_t leftover = static_cast<uint16_t>(recLen - neededLen);
                     const uint16_t newRecLen = (leftover >= 12) ? neededLen : recLen;
+                    std::memset(blk->data() + off, 0, newRecLen);
                     std::memcpy(blk->data() + off + 0, &childIno, sizeof(childIno));
                     std::memcpy(blk->data() + off + 4, &newRecLen, sizeof(newRecLen));
                     (*blk)[off + 6] = static_cast<uint8_t>(name.size());
                     (*blk)[off + 7] = fileType;
                     std::memcpy(blk->data() + off + 8, name.data(), name.size());
                     if (leftover >= 12) {
+                        std::memset(blk->data() + off + neededLen, 0, leftover);
                         const uint32_t zeroIno = 0;
                         std::memcpy(blk->data() + off + neededLen + 0, &zeroIno, sizeof(zeroIno));
                         std::memcpy(blk->data() + off + neededLen + 4, &leftover, sizeof(leftover));
@@ -3155,6 +3273,9 @@ private:
                         std::memcpy(blk->data() + off + 0, &zeroIno, sizeof(zeroIno));
                         (*blk)[off + 6] = 0;
                         (*blk)[off + 7] = 0;
+                        if (recLen > 8) {
+                            std::memset(blk->data() + off + 8, 0, recLen - 8);
+                        }
                     }
                     if (HasMetadataCsum()) {
                         ApplyDirBlockTailChecksum(csumSeed_, dirIno, dirInode.i_generation, *blk);
@@ -3651,7 +3772,7 @@ private:
                     }
                 }
                 uint32_t usedBlks = 0;
-                for (uint32_t bit = 0; bit < blocksInGroup; ++bit) {
+                for (uint32_t bit = 0; bit < blocksInGroup && (bit / 8) < groupBlockBitmaps[g].size(); ++bit) {
                     if (groupBlockBitmaps[g][bit / 8] & (1U << (bit % 8))) usedBlks++;
                 }
                 const uint32_t gdFreeBlks = GroupFreeBlocks(gd);
@@ -3686,7 +3807,7 @@ private:
                     }
                 }
                 uint32_t usedInos = 0;
-                for (uint32_t bit = 0; bit < activeSb.s_inodes_per_group; ++bit) {
+                for (uint32_t bit = 0; bit < activeSb.s_inodes_per_group && (bit / 8) < groupInodeBitmaps[g].size(); ++bit) {
                     if (groupInodeBitmaps[g][bit / 8] & (1U << (bit % 8))) usedInos++;
                 }
                 const uint32_t gdFreeInos = GroupFreeInodes(gd);
@@ -3729,7 +3850,7 @@ private:
             const uint64_t rel = physBlk - activeSb.s_first_data_block;
             const uint32_t g = static_cast<uint32_t>(rel / activeSb.s_blocks_per_group);
             const uint32_t bit = static_cast<uint32_t>(rel % activeSb.s_blocks_per_group);
-            if (g >= groupBlockBitmaps.size() || groupBlockBitmaps[g].empty()) return false;
+            if (g >= groupBlockBitmaps.size() || (bit / 8) >= groupBlockBitmaps[g].size()) return false;
             return (groupBlockBitmaps[g][bit / 8] & (1U << (bit % 8))) != 0;
         };
 
@@ -3737,7 +3858,7 @@ private:
             if (ino == 0 || ino > activeSb.s_inodes_count) return false;
             const uint32_t g = (ino - 1) / activeSb.s_inodes_per_group;
             const uint32_t bit = (ino - 1) % activeSb.s_inodes_per_group;
-            if (g >= groupInodeBitmaps.size() || groupInodeBitmaps[g].empty()) return false;
+            if (g >= groupInodeBitmaps.size() || (bit / 8) >= groupInodeBitmaps[g].size()) return false;
             return (groupInodeBitmaps[g][bit / 8] & (1U << (bit % 8))) != 0;
         };
 
@@ -3778,6 +3899,23 @@ private:
                                 JournalReplayReport rep{};
                                 if (jCheck.Replay(rep)) {
                                     lastJournalReplayReport_ = rep;
+                                    uncheckpointedOverlay_.clear();
+                                    LoadSuperBlockLocked();
+                                    InitJournalLocked();
+                                    ScrubReport postReplay{};
+                                    if (CheckAndScrubLocked(postReplay, false)) {
+                                        const uint64_t repairedJnl = report.errorsRepaired + 1;
+                                        const uint64_t detectedJnl = report.errorsDetected;
+                                        const uint64_t jnlErrs = report.journalErrors;
+                                        auto findings = std::move(report.findings);
+                                        report = std::move(postReplay);
+                                        report.journalErrors += jnlErrs;
+                                        report.errorsDetected += detectedJnl;
+                                        report.errorsRepaired += repairedJnl;
+                                        report.findings.insert(report.findings.begin(), findings.begin(), findings.end());
+                                        report.isClean = (report.errorsDetected == report.errorsRepaired);
+                                        return true;
+                                    }
                                     report.errorsRepaired++;
                                 }
                             }
@@ -3937,7 +4075,7 @@ private:
                         std::memcpy(&entIno, dirBlk.data() + off + 0, sizeof(entIno));
                         std::memcpy(&recLen, dirBlk.data() + off + 4, sizeof(recLen));
                         const uint8_t nameLen = dirBlk[off + 6];
-                        if (recLen < 8 || off + recLen > usableLimit || static_cast<size_t>(8) + nameLen > recLen) {
+                        if (recLen < 8 || (recLen & 3U) != 0 || off + recLen > usableLimit || static_cast<size_t>(8) + nameLen > recLen) {
                             recordError(report.directoryErrors,
                                         "Corrupt directory entry in inode " + std::to_string(ino));
                             break;

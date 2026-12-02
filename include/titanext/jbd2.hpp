@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstring>
 #include <ctime>
+#include <limits>
 #include <map>
 #include <memory>
 #include <string>
@@ -172,7 +173,7 @@ public:
         const size_t totalSlotsNeeded = descCount + dirtyBlocks.size() + 1;
 
         if (totalSlotsNeeded > ringLen) {
-            if (!checkpointToHome) return false;
+            if (!checkpointToHome || activeStart_ != 0) return false;
             for (const auto& [physBlk, buf] : dirtyBlocks) {
                 if (!writeDiskBlock(physBlk, buf)) return false;
             }
@@ -309,13 +310,14 @@ public:
 
         if (activeStart_ == 0) {
             report.wasDirty = false;
-            report.lastSequence = (nextSeq_ > 0) ? (nextSeq_ - 1) : 0;
+            report.lastSequence = static_cast<uint32_t>(nextSeq_ - 1U);
             return true;
         }
 
         report.wasDirty = true;
         const uint32_t ringLen = RingCapacity();
         const bool hasCsumV3 = (incompatFeatures_ & JBD2_FEATURE_INCOMPAT_CSUM_V3) != 0;
+        const uint64_t devTotalBlocks = device_->getTotalBytes() / static_cast<uint64_t>(blockSize_);
 
         uint32_t cursor = activeStart_;
         uint32_t expectedSeq = activeStartSeq_;
@@ -332,6 +334,11 @@ public:
             const uint32_t seq = ReadBE32(blk.data() + 8);
 
             if (magic != JBD2_MAGIC_NUMBER || seq != expectedSeq) {
+                if (report.transactionsReplayed == 0 ||
+                    (magic == JBD2_MAGIC_NUMBER &&
+                     static_cast<int32_t>(seq - expectedSeq) > 0)) {
+                    report.stoppedOnTornTx = true;
+                }
                 break;
             }
 
@@ -432,6 +439,10 @@ public:
                     }
 
                     const uint64_t targetPhys = (static_cast<uint64_t>(blkHi) << 32) | blkLo;
+                    if (targetPhys >= devTotalBlocks || isJournalPhysBlock(targetPhys)) {
+                        txCorrupt = true;
+                        break;
+                    }
                     txBlocks.emplace_back(targetPhys, std::move(dataBuf));
 
                     if (flags & JBD2_FLAG_LAST_TAG) {
@@ -506,7 +517,7 @@ private:
             if (errOut) *errOut = "JBD2 block size mismatch";
             return false;
         }
-        if (maxlen < 4 || maxlen > physBlocks_.size() || first == 0 || first >= maxlen) {
+        if (maxlen < 4 || maxlen > physBlocks_.size() || first == 0 || first >= maxlen || (maxlen - first) < 3) {
             if (errOut) *errOut = "Invalid JBD2 geometry";
             return false;
         }
@@ -515,6 +526,11 @@ private:
             return false;
         }
         if (btype == JBD2_SUPERBLOCK_V2 && (incompat & JBD2_FEATURE_INCOMPAT_CSUM_V3)) {
+            const uint8_t csumType = jsbBlk[offsetof(Jbd2SuperBlock, s_checksum_type)];
+            if (csumType != JBD2_CRC32C_CHKSUM) {
+                if (errOut) *errOut = "Unsupported JBD2 checksum algorithm";
+                return false;
+            }
             const uint32_t storedCsum = ReadBE32(jsbBlk.data() + offsetof(Jbd2SuperBlock, s_checksum));
             const uint32_t calcCsum = ComputeSuperBlockChecksum(jsbBlk);
             if (storedCsum != calcCsum) {
@@ -525,23 +541,36 @@ private:
         return true;
     }
 
+    bool isJournalPhysBlock(uint64_t physBlk) const noexcept {
+        for (uint64_t jb : physBlocks_) {
+            if (jb == physBlk) return true;
+        }
+        return false;
+    }
+
     uint32_t advanceSlot(uint32_t slot) const noexcept {
         return (slot + 1 >= maxLen_) ? firstSlot_ : (slot + 1);
     }
 
     bool readJournalSlot(uint32_t slot, std::vector<uint8_t>& outBuf) {
-        if (slot >= physBlocks_.size()) return false;
+        if (!device_ || blockSize_ == 0 || slot >= physBlocks_.size()) return false;
+        const uint64_t phys = physBlocks_[slot];
+        if (phys > (std::numeric_limits<uint64_t>::max)() / static_cast<uint64_t>(blockSize_)) return false;
         outBuf.resize(blockSize_);
-        return device_->readBytes(physBlocks_[slot] * static_cast<uint64_t>(blockSize_), blockSize_, outBuf.data());
+        return device_->readBytes(phys * static_cast<uint64_t>(blockSize_), blockSize_, outBuf.data());
     }
 
     bool writeJournalSlot(uint32_t slot, const std::vector<uint8_t>& buf) {
-        if (slot >= physBlocks_.size() || buf.size() != blockSize_) return false;
-        return device_->writeBytes(physBlocks_[slot] * static_cast<uint64_t>(blockSize_), blockSize_, buf.data());
+        if (!device_ || blockSize_ == 0 || slot >= physBlocks_.size() || buf.size() != blockSize_) return false;
+        const uint64_t phys = physBlocks_[slot];
+        if (phys > (std::numeric_limits<uint64_t>::max)() / static_cast<uint64_t>(blockSize_)) return false;
+        return device_->writeBytes(phys * static_cast<uint64_t>(blockSize_), blockSize_, buf.data());
     }
 
     bool writeDiskBlock(uint64_t physBlk, const std::vector<uint8_t>& buf) {
-        if (buf.size() != blockSize_) return false;
+        if (!device_ || blockSize_ == 0 || buf.size() != blockSize_) return false;
+        const uint64_t devTotalBlocks = device_->getTotalBytes() / static_cast<uint64_t>(blockSize_);
+        if (physBlk >= devTotalBlocks) return false;
         return device_->writeBytes(physBlk * static_cast<uint64_t>(blockSize_), blockSize_, buf.data());
     }
 

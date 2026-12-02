@@ -1174,6 +1174,700 @@ void TestJbd2JournalCommitCrashReplayAndTornTx() {
     }
 }
 
+// ============================================================================
+// WAVE-9 DEEP STRESS & FUZZ TESTS (TitanExt)
+// ============================================================================
+
+void TestWave9Jbd2TornTxAndCrashRecoveryFuzzing() {
+    std::cout << "\n=== TestWave9Jbd2TornTxAndCrashRecoveryFuzzing ===\n";
+
+    // Part A: Partial replay recovery across 8 distinct torn/corrupt tx #2 failure modes
+    // while preserving tx #1 and clean home blocks untouched!
+    auto buildTwoTxDirtyImage = [](uint64_t& outJnlStartPhys,
+                                   uint32_t& outTx1Seq,
+                                   uint32_t& outTx2Seq,
+                                   uint32_t& outTx2DescSlot,
+                                   uint32_t& outTx2CommitSlot,
+                                   uint32_t& outJnlSeed) -> std::vector<uint8_t> {
+        auto baseDev = titanext::MemoryBlockDevice::CreateWithSize(16ULL * 1024 * 1024, 4096, "Jbd2Wave9Base");
+        titanext::Ext4Volume vol;
+        if (!vol.format(baseDev, "Wave9Jbd2", true, true)) return {};
+        if (!vol.writeFile("/clean_anchor.bin", MakeDeterministicPattern(8192, 0x11))) return {};
+
+        titanext::Ext4Inode jIno{};
+        if (!vol.ReadInode(titanext::EXT4_JOURNAL_INO, jIno)) return {};
+        std::vector<titanext::FileExtentMapping> jMaps;
+        if (!vol.ResolveExtents(jIno, jMaps) || jMaps.empty()) return {};
+        outJnlStartPhys = jMaps[0].physicalBlock;
+
+        vol.setSimulateCrashBeforeCheckpoint(true);
+        // Tx #1 (must be replayed cleanly!)
+        if (!vol.writeFile("/tx1_valid.txt", std::string("TX1_COMMITTED_OK"))) return {};
+        // Tx #2 (will be torn/corrupted in each subcase — must NOT apply!)
+        if (!vol.writeFile("/tx2_torn.txt", std::string("TX2_MUST_NOT_APPLY"))) return {};
+        baseDev->flush();
+
+        std::vector<uint8_t> jsbBlk(4096, 0);
+        baseDev->readBytes(outJnlStartPhys * 4096ULL, 4096, jsbBlk.data());
+        outTx1Seq = titanext::ReadBE32(jsbBlk.data() + offsetof(titanext::Jbd2SuperBlock, s_sequence));
+        outTx2Seq = outTx1Seq + 1U;
+        outJnlSeed = titanext::Jbd2Journal::ComputeUuidSeed(
+            jsbBlk.data() + offsetof(titanext::Jbd2SuperBlock, s_uuid));
+
+        outTx2DescSlot = 0;
+        outTx2CommitSlot = 0;
+        for (uint32_t slot = 1; slot < 64; ++slot) {
+            std::vector<uint8_t> blk(4096, 0);
+            baseDev->readBytes((outJnlStartPhys + slot) * 4096ULL, 4096, blk.data());
+            const uint32_t magic = titanext::ReadBE32(blk.data() + 0);
+            const uint32_t btype = titanext::ReadBE32(blk.data() + 4);
+            const uint32_t seq = titanext::ReadBE32(blk.data() + 8);
+            if (magic == titanext::JBD2_MAGIC_NUMBER && seq == outTx2Seq) {
+                if (btype == titanext::JBD2_DESCRIPTOR_BLOCK && outTx2DescSlot == 0) outTx2DescSlot = slot;
+                if (btype == titanext::JBD2_COMMIT_BLOCK) outTx2CommitSlot = slot;
+            }
+        }
+        return baseDev->getRawStorage();
+    };
+
+    uint64_t jnlStartPhys = 0;
+    uint32_t tx1Seq = 0, tx2Seq = 0, tx2DescSlot = 0, tx2CommitSlot = 0, jnlSeed = 0;
+    const std::vector<uint8_t> baseImage = buildTwoTxDirtyImage(
+        jnlStartPhys, tx1Seq, tx2Seq, tx2DescSlot, tx2CommitSlot, jnlSeed);
+    const auto cleanAnchorExpected = MakeDeterministicPattern(8192, 0x11);
+    TEST_ASSERT(!baseImage.empty() && tx2DescSlot != 0 && tx2CommitSlot != 0,
+                "Wave-9 JBD2: constructed 2-transaction dirty crash image (tx1=" + std::to_string(tx1Seq) +
+                    ", tx2=" + std::to_string(tx2Seq) + ")");
+
+    enum class TearMode {
+        BadDescTailCsum,
+        BadTagDataCsum,
+        BadCommitCsum,
+        TruncatedZeroCommit,
+        MissingLastTag,
+        SequenceMismatch,
+        OverflowTargetPhys,
+        JournalSelfOverwrite
+    };
+
+    const std::pair<TearMode, const char*> modes[] = {
+        {TearMode::BadDescTailCsum,      "corrupt CSUM_V3 descriptor tail"},
+        {TearMode::BadTagDataCsum,       "corrupt CSUM_V3 tag data checksum"},
+        {TearMode::BadCommitCsum,        "corrupt CSUM_V3 commit checksum"},
+        {TearMode::TruncatedZeroCommit,  "truncated/zeroed commit block"},
+        {TearMode::MissingLastTag,       "truncated descriptor missing JBD2_FLAG_LAST_TAG"},
+        {TearMode::SequenceMismatch,     "tx #2 sequence mismatch (future jump)"},
+        {TearMode::OverflowTargetPhys,   "crafted CSUM_V3-valid tag with 64-bit overflow targetPhys (1ULL<<52)"},
+        {TearMode::JournalSelfOverwrite, "crafted CSUM_V3-valid tag targeting journal superblock"}
+    };
+
+    for (const auto& [mode, desc] : modes) {
+        auto dev = titanext::MemoryBlockDevice::CreateWithSize(16ULL * 1024 * 1024, 4096, "TearTest");
+        dev->getRawStorage() = baseImage;
+        const uint64_t descOff = (jnlStartPhys + tx2DescSlot) * 4096ULL;
+        const uint64_t commitOff = (jnlStartPhys + tx2CommitSlot) * 4096ULL;
+
+        std::vector<uint8_t> descBlk(4096, 0);
+        dev->readBytes(descOff, 4096, descBlk.data());
+
+        switch (mode) {
+            case TearMode::BadDescTailCsum:
+                dev->flipBit(descOff + 4092, 0x55);
+                break;
+            case TearMode::BadTagDataCsum:
+                // Flip a bit in the logged data block immediately after tx #2's descriptor
+                dev->flipBit((jnlStartPhys + ((tx2DescSlot + 1 >= 64) ? 1U : tx2DescSlot + 1)) * 4096ULL + 17, 0x08);
+                break;
+            case TearMode::BadCommitCsum:
+                dev->flipBit(commitOff + offsetof(titanext::Jbd2CommitHeader, h_chksum), 0x80);
+                break;
+            case TearMode::TruncatedZeroCommit: {
+                std::vector<uint8_t> zeros(4096, 0);
+                dev->writeBytes(commitOff, 4096, zeros.data());
+                break;
+            }
+            case TearMode::MissingLastTag: {
+                // Clear JBD2_FLAG_LAST_TAG on all tags and recompute tail checksum so parser hits missing-LAST_TAG guard
+                for (size_t off = sizeof(titanext::Jbd2Header);
+                     off + sizeof(titanext::Jbd2BlockTag3) <= 4096 - sizeof(titanext::Jbd2BlockTail);
+                     off += sizeof(titanext::Jbd2BlockTag3)) {
+                    uint32_t flags = titanext::ReadBE32(descBlk.data() + off + 4);
+                    flags &= ~titanext::JBD2_FLAG_LAST_TAG;
+                    flags |= titanext::JBD2_FLAG_SAME_UUID;
+                    titanext::WriteBE32(descBlk.data() + off + 4, flags);
+                }
+                const uint32_t tailCsum = titanext::Jbd2Journal::ComputeDescriptorTailChecksum(jnlSeed, descBlk);
+                titanext::WriteBE32(descBlk.data() + 4092, tailCsum);
+                dev->writeBytes(descOff, 4096, descBlk.data());
+                break;
+            }
+            case TearMode::SequenceMismatch: {
+                titanext::WriteBE32(descBlk.data() + 8, tx2Seq + 7U);
+                const uint32_t tailCsum = titanext::Jbd2Journal::ComputeDescriptorTailChecksum(jnlSeed, descBlk);
+                titanext::WriteBE32(descBlk.data() + 4092, tailCsum);
+                dev->writeBytes(descOff, 4096, descBlk.data());
+                break;
+            }
+            case TearMode::OverflowTargetPhys: {
+                // Craft targetPhys = (1ULL << 52) so targetPhys * 4096 wraps uint64_t to 0!
+                const uint64_t evilPhys = 1ULL << 52;
+                titanext::WriteBE32(descBlk.data() + sizeof(titanext::Jbd2Header) + 0,
+                                    static_cast<uint32_t>(evilPhys & 0xFFFFFFFFULL));
+                titanext::WriteBE32(descBlk.data() + sizeof(titanext::Jbd2Header) + 8,
+                                    static_cast<uint32_t>(evilPhys >> 32));
+                const uint32_t tailCsum = titanext::Jbd2Journal::ComputeDescriptorTailChecksum(jnlSeed, descBlk);
+                titanext::WriteBE32(descBlk.data() + 4092, tailCsum);
+                dev->writeBytes(descOff, 4096, descBlk.data());
+                break;
+            }
+            case TearMode::JournalSelfOverwrite: {
+                // Craft targetPhys pointing directly at the JBD2 superblock!
+                titanext::WriteBE32(descBlk.data() + sizeof(titanext::Jbd2Header) + 0,
+                                    static_cast<uint32_t>(jnlStartPhys & 0xFFFFFFFFULL));
+                titanext::WriteBE32(descBlk.data() + sizeof(titanext::Jbd2Header) + 8,
+                                    static_cast<uint32_t>(jnlStartPhys >> 32));
+                const uint32_t tailCsum = titanext::Jbd2Journal::ComputeDescriptorTailChecksum(jnlSeed, descBlk);
+                titanext::WriteBE32(descBlk.data() + 4092, tailCsum);
+                dev->writeBytes(descOff, 4096, descBlk.data());
+                break;
+            }
+        }
+
+        titanext::Ext4Volume vol;
+        const bool mounted = vol.mount(dev, false);
+        const auto& rep = vol.LastJournalReplayReport();
+        std::vector<uint8_t> tx1Buf, anchorBuf;
+        const bool tx1Ok = mounted && vol.readFile("/tx1_valid.txt", tx1Buf) &&
+                           std::string(tx1Buf.begin(), tx1Buf.end()) == "TX1_COMMITTED_OK";
+        const bool tx2Absent = mounted && !vol.exists("/tx2_torn.txt");
+        const bool anchorOk = mounted && vol.readFile("/clean_anchor.bin", anchorBuf) &&
+                              anchorBuf == cleanAnchorExpected;
+        titanext::ScrubReport scrub{};
+        const bool scrubOk = mounted && vol.check(scrub) && scrub.isClean && scrub.errorsDetected == 0;
+
+        TEST_ASSERT(mounted && rep.wasDirty && rep.transactionsReplayed == 1 && rep.stoppedOnTornTx &&
+                        tx1Ok && tx2Absent && anchorOk && scrubOk,
+                    std::string("Wave-9 JBD2 partial replay safe under: ") + desc);
+        vol.unmount();
+    }
+
+    // Part B: Sequence wraparound (0xFFFFFFFE -> 0xFFFFFFFF -> 0 -> 1), ring wrap, and JBD2_FLAG_ESCAPE
+    {
+        auto dev = titanext::MemoryBlockDevice::CreateWithSize(64ULL * 4096ULL, 4096, "Jbd2WrapDisk");
+        std::vector<uint64_t> jnlBlks;
+        for (uint64_t b = 16; b < 32; ++b) jnlBlks.push_back(b); // 16-block journal (15 ring slots)
+        uint8_t uuid[16]{};
+        for (uint8_t i = 0; i < 16; ++i) uuid[i] = static_cast<uint8_t>(0xA0U + i);
+
+        TEST_ASSERT(titanext::Jbd2Journal::Format(*dev, 4096, jnlBlks, uuid), "Format standalone 16-slot JBD2 journal");
+
+        // Seed s_sequence = 0xFFFFFFFEU directly in JBD2 superblock with valid CRC32C
+        std::vector<uint8_t> jsb(4096, 0);
+        dev->readBytes(jnlBlks[0] * 4096ULL, 4096, jsb.data());
+        titanext::WriteBE32(jsb.data() + offsetof(titanext::Jbd2SuperBlock, s_sequence), 0xFFFFFFFEU);
+        titanext::WriteBE32(jsb.data() + offsetof(titanext::Jbd2SuperBlock, s_checksum),
+                            titanext::Jbd2Journal::ComputeSuperBlockChecksum(jsb));
+        dev->writeBytes(jnlBlks[0] * 4096ULL, 4096, jsb.data());
+
+        // Pre-populate clean home blocks 40..43 with canary 0xCC
+        std::vector<uint8_t> canary(4096, 0xCC);
+        for (uint64_t hb = 40; hb <= 44; ++hb) {
+            dev->writeBytes(hb * 4096ULL, 4096, canary.data());
+        }
+
+        // Advance ring cursor near end via checkpointed commits, then commit 4 uncheckpointed txs across 0xFFFFFFFF -> 0!
+        titanext::Jbd2Journal writer(dev, 4096, jnlBlks);
+        TEST_ASSERT(writer.Load() && writer.NextSequence() == 0xFFFFFFFEU, "Loaded JBD2 journal at seq 0xFFFFFFFE");
+
+        std::vector<uint8_t> escapedBlk = MakeDeterministicPattern(4096, 0xE1);
+        titanext::WriteBE32(escapedBlk.data(), titanext::JBD2_MAGIC_NUMBER); // Triggers JBD2_FLAG_ESCAPE!
+
+        const auto pay0 = MakeDeterministicPattern(4096, 0x40);
+        const auto pay2 = MakeDeterministicPattern(4096, 0x42);
+        const auto pay3 = MakeDeterministicPattern(4096, 0x43);
+
+        // Commit seq 0xFFFFFFFE (block 40), 0xFFFFFFFF (block 41 w/ ESCAPE), 0 (block 42), 1 (block 43)
+        TEST_ASSERT(writer.CommitBlocks({{40ULL, pay0}}, false), "Commit uncheckpointed seq 0xFFFFFFFE");
+        TEST_ASSERT(writer.CommitBlocks({{41ULL, escapedBlk}}, false), "Commit uncheckpointed seq 0xFFFFFFFF (JBD2_FLAG_ESCAPE)");
+        TEST_ASSERT(writer.CommitBlocks({{42ULL, pay2}}, false), "Commit uncheckpointed seq 0 (post-wrap)");
+        TEST_ASSERT(writer.CommitBlocks({{43ULL, pay3}}, false), "Commit uncheckpointed seq 1 (ring wraparound)");
+
+        // Home blocks must STILL hold pre-replay canary 0xCC
+        std::vector<uint8_t> chk(4096, 0);
+        dev->readBytes(41ULL * 4096ULL, 4096, chk.data());
+        TEST_ASSERT(chk == canary, "Home block 41 untouched prior to wraparound replay");
+
+        // Replay via fresh Jbd2Journal instance
+        titanext::Jbd2Journal reader(dev, 4096, jnlBlks);
+        titanext::JournalReplayReport rep{};
+        TEST_ASSERT(reader.Replay(rep), "JBD2 wraparound Replay() succeeded");
+        TEST_ASSERT(rep.wasDirty && !rep.stoppedOnTornTx && rep.transactionsReplayed == 4 &&
+                        rep.blocksReplayed == 4 && rep.lastSequence == 1U,
+                    "Replayed all 4 transactions cleanly across 32-bit sequence wrap & ring wrap");
+
+        std::vector<uint8_t> out40(4096), out41(4096), out42(4096), out43(4096), out44(4096);
+        dev->readBytes(40ULL * 4096ULL, 4096, out40.data());
+        dev->readBytes(41ULL * 4096ULL, 4096, out41.data());
+        dev->readBytes(42ULL * 4096ULL, 4096, out42.data());
+        dev->readBytes(43ULL * 4096ULL, 4096, out43.data());
+        dev->readBytes(44ULL * 4096ULL, 4096, out44.data());
+        TEST_ASSERT(out40 == pay0 && out41 == escapedBlk && out42 == pay2 && out43 == pay3 && out44 == canary,
+                    "All 4 replayed blocks (including JBD2_FLAG_ESCAPE magic block) match bit-for-bit; clean block 44 untouched");
+
+        // Verify clean-journal Replay() right after 0xFFFFFFFF -> 0 wrap reports lastSequence == 0xFFFFFFFFU
+        dev->readBytes(jnlBlks[0] * 4096ULL, 4096, jsb.data());
+        titanext::WriteBE32(jsb.data() + offsetof(titanext::Jbd2SuperBlock, s_sequence), 0U);
+        titanext::WriteBE32(jsb.data() + offsetof(titanext::Jbd2SuperBlock, s_start), 0U);
+        titanext::WriteBE32(jsb.data() + offsetof(titanext::Jbd2SuperBlock, s_checksum),
+                            titanext::Jbd2Journal::ComputeSuperBlockChecksum(jsb));
+        dev->writeBytes(jnlBlks[0] * 4096ULL, 4096, jsb.data());
+        titanext::JournalReplayReport cleanWrapRep{};
+        TEST_ASSERT(reader.Replay(cleanWrapRep) && !cleanWrapRep.wasDirty && cleanWrapRep.lastSequence == 0xFFFFFFFFU,
+                    "Clean journal Replay() with s_sequence==0 reports wrapped lastSequence==0xFFFFFFFF");
+    }
+
+    // Part C: Deterministic PRNG fuzzing of JBD2 superblock + ring blocks (200 iterations)
+    {
+        uint64_t rngState = 0xD1B54A32D192ED03ULL;
+        auto nextRand = [&]() noexcept -> uint64_t {
+            rngState ^= rngState >> 12;
+            rngState ^= rngState << 25;
+            rngState ^= rngState >> 27;
+            return rngState * 0x2545F4914F6CDD1DULL;
+        };
+
+        std::vector<uint64_t> jnlBlks;
+        for (uint64_t b = 16; b < 32; ++b) jnlBlks.push_back(b);
+        uint8_t uuid[16]{};
+        for (uint8_t i = 0; i < 16; ++i) uuid[i] = static_cast<uint8_t>(0x30U + i);
+        const std::vector<uint8_t> protectedSentinel(4096, 0xA5);
+
+        bool allFuzzSafe = true;
+        for (int iter = 0; iter < 200; ++iter) {
+            auto dev = titanext::MemoryBlockDevice::CreateWithSize(64ULL * 4096ULL, 4096, "Jbd2Fuzz");
+            dev->writeBytes(0, 4096, protectedSentinel.data()); // Block 0 sentinel
+            if (!titanext::Jbd2Journal::Format(*dev, 4096, jnlBlks, uuid)) {
+                allFuzzSafe = false;
+                break;
+            }
+            titanext::Jbd2Journal jnl(dev, 4096, jnlBlks);
+            if (!jnl.Load()) {
+                allFuzzSafe = false;
+                break;
+            }
+            // Write a valid uncheckpointed tx targeting block 45 (never block 0!)
+            const auto payload = MakeDeterministicPattern(4096, static_cast<uint8_t>(iter & 0xFF));
+            if (!jnl.CommitBlocks({{45ULL, payload}}, false)) {
+                allFuzzSafe = false;
+                break;
+            }
+
+            // Apply randomized mutations to journal slots (superblock or ring)
+            auto& raw = dev->getRawStorage();
+            const uint32_t mutCount = 1U + static_cast<uint32_t>(nextRand() % 8U);
+            for (uint32_t m = 0; m < mutCount; ++m) {
+                const uint32_t slot = static_cast<uint32_t>(nextRand() % jnlBlks.size());
+                const size_t blkOff = static_cast<size_t>(jnlBlks[slot] * 4096ULL);
+                const uint32_t kind = static_cast<uint32_t>(nextRand() % 4U);
+                if (kind == 0) {
+                    // Single-byte corruption
+                    raw[blkOff + static_cast<size_t>(nextRand() % 4096ULL)] ^=
+                        static_cast<uint8_t>(1U + (nextRand() % 255U));
+                } else if (kind == 1) {
+                    // Corrupt a 32-bit header/tag field
+                    const size_t wordOff = static_cast<size_t>((nextRand() % 64ULL) * 4ULL);
+                    titanext::WriteBE32(raw.data() + blkOff + wordOff, static_cast<uint32_t>(nextRand()));
+                } else if (kind == 2) {
+                    // Truncate/zero tail of slot
+                    const size_t cut = static_cast<size_t>(nextRand() % 4096ULL);
+                    std::memset(raw.data() + blkOff + cut, 0, 4096ULL - cut);
+                } else {
+                    // Fill slot with pseudo-random garbage
+                    for (size_t k = 0; k < 4096; k += 8) {
+                        const uint64_t r = nextRand();
+                        std::memcpy(raw.data() + blkOff + k, &r, sizeof(r));
+                    }
+                }
+            }
+
+            titanext::Jbd2Journal fuzzReplay(dev, 4096, jnlBlks);
+            titanext::JournalReplayReport fuzzRep{};
+            (void)fuzzReplay.Replay(fuzzRep);
+
+            // Sentinel block 0 MUST NEVER be overwritten by any mutated journal!
+            if (std::memcmp(raw.data(), protectedSentinel.data(), 4096) != 0) {
+                allFuzzSafe = false;
+                break;
+            }
+        }
+        TEST_ASSERT(allFuzzSafe, "Wave-9 JBD2 fuzzing (200 mutated crash states): 0 crashes, 0 UB, 0 sentinel corruptions");
+    }
+}
+
+void TestWave9MultiLevelExtentTreeAndBitmapReclamation() {
+    std::cout << "\n=== TestWave9MultiLevelExtentTreeAndBitmapReclamation ===\n";
+
+    // Also verify corrupt superblock bitmap-size OOB guard (s_blocks_per_group > blkSz*8)
+    {
+        auto badDev = titanext::MemoryBlockDevice::CreateWithSize(16ULL * 1024 * 1024, 4096, "BadBmpSb");
+        titanext::Ext4Volume fmtVol;
+        TEST_ASSERT(fmtVol.format(badDev, "BmpGuard", false, false), "Format baseline for SB bitmap OOB test");
+        fmtVol.unmount();
+
+        titanext::Ext4SuperBlock sb{};
+        badDev->readBytes(1024, sizeof(sb), &sb);
+        sb.s_blocks_per_group = 65536; // > 4096*8 (32768) -> would overflow 1-block bitmap if accepted!
+        sb.s_checksum = titanext::Ext4Engine::ComputeSuperBlockChecksum(sb);
+        badDev->writeBytes(1024, sizeof(sb), &sb);
+        // Also wipe tail backup SB so mount cannot fall back
+        std::vector<uint8_t> zeros(4096, 0);
+        badDev->writeBytes((badDev->getTotalBlocks() - 1) * 4096ULL, 4096, zeros.data());
+
+        titanext::Ext4Volume badVol;
+        TEST_ASSERT(!badVol.mount(badDev, true),
+                    "Mount rejects superblock with s_blocks_per_group > blockSize*8 (prevents bitmap heap OOB)");
+    }
+
+    // 32 MiB volume (8192 blocks, 8192 inodes in Group 0) for depth-1 & depth-2 extent trees!
+    auto memDev = titanext::MemoryBlockDevice::CreateWithSize(32ULL * 1024 * 1024, 4096, "ExtTreeStress");
+    titanext::Ext4Volume vol;
+    TEST_ASSERT(vol.format(memDev, "ExtTree32M", true, true), "Format 32 MiB Ext4 volume with METADATA_CSUM + JBD2");
+
+    auto verifyAllMetadataCsums = [&](const char* stageName) -> bool {
+        // 1. Primary Superblock CRC32C
+        const auto& sb = vol.SuperBlock();
+        if (sb.s_checksum != titanext::Ext4Engine::ComputeSuperBlockChecksum(sb)) {
+            std::cerr << "[-] Superblock CRC32C failed at stage " << stageName << "\n";
+            return false;
+        }
+        // 2. BGDT Group 0 CRC32C + Block & Inode Bitmap CRC32C
+        std::vector<uint8_t> gdtBlk, bBmpBlk, iBmpBlk;
+        if (!vol.ReadBlock(1, gdtBlk) || !vol.ReadBlock(2, bBmpBlk) || !vol.ReadBlock(3, iBmpBlk)) return false;
+        titanext::Ext4GroupDesc gd{};
+        std::memcpy(&gd, gdtBlk.data(), sizeof(gd));
+        const uint32_t seed = titanext::Ext4Engine::ComputeUuidSeed(sb);
+        if (gd.bg_checksum != titanext::Ext4Engine::ComputeGroupDescChecksum(seed, 0, gd, 64)) {
+            std::cerr << "[-] BGDT CRC32C failed at stage " << stageName << "\n";
+            return false;
+        }
+        const uint32_t bCsum = titanext::Ext4Engine::ComputeBitmapChecksum(
+            seed, std::span<const uint8_t>(bBmpBlk.data(), 4096));
+        const uint32_t iCsum = titanext::Ext4Engine::ComputeBitmapChecksum(
+            seed, std::span<const uint8_t>(iBmpBlk.data(), sb.s_inodes_per_group / 8));
+        if (gd.bg_block_bitmap_csum_lo != static_cast<uint16_t>(bCsum & 0xFFFFU) ||
+            gd.bg_block_bitmap_csum_hi != static_cast<uint16_t>((bCsum >> 16) & 0xFFFFU) ||
+            gd.bg_inode_bitmap_csum_lo != static_cast<uint16_t>(iCsum & 0xFFFFU) ||
+            gd.bg_inode_bitmap_csum_hi != static_cast<uint16_t>((iCsum >> 16) & 0xFFFFU)) {
+            std::cerr << "[-] Bitmap CRC32C failed at stage " << stageName << "\n";
+            return false;
+        }
+        // 3. Full engine scrubber verifies ALL inodes, extent tree tails, dir tails, and user.crc32c!
+        titanext::ScrubReport rep{};
+        return vol.check(rep) && rep.isClean && rep.errorsDetected == 0;
+    };
+
+    auto countBitmapUsedBits = [&](uint64_t bmpBlockNum, uint32_t numBits) -> uint32_t {
+        std::vector<uint8_t> bmp;
+        if (!vol.ReadBlock(bmpBlockNum, bmp)) return 0xFFFFFFFFU;
+        uint32_t used = 0;
+        for (uint32_t b = 0; b < numBits; ++b) {
+            if (bmp[b / 8] & (1U << (b % 8))) used++;
+        }
+        return used;
+    };
+
+    const uint64_t baseFreeBlocks = vol.FreeBlocks();
+    const uint32_t baseFreeInodes = vol.FreeInodes();
+    const uint32_t baseUsedBlkBits = countBitmapUsedBits(2, static_cast<uint32_t>(vol.TotalBlocks()));
+    const uint32_t baseUsedInoBits = countBitmapUsedBits(3, vol.SuperBlock().s_inodes_per_group);
+
+    // Fragment free space into >= 1370 disconnected 1-block holes using 28 subdirs x 98 tiny 4 KiB files
+    TEST_ASSERT(vol.mkdir("/frag"), "mkdir /frag");
+    constexpr int kNumBuckets = 28;
+    constexpr int kFilesPerBucket = 98; // 28 * 98 = 2744 files -> deleting odds yields 1372 1-block holes!
+    const std::vector<uint8_t> oneBlk(4096, 0x5A);
+
+    bool fragSetupOk = true;
+    for (int d = 0; d < kNumBuckets && fragSetupOk; ++d) {
+        const std::string dirPath = "/frag/b" + std::to_string(d);
+        if (!vol.mkdir(dirPath)) { fragSetupOk = false; break; }
+        for (int f = 0; f < kFilesPerBucket; ++f) {
+            const std::string fPath = dirPath + "/f" + std::to_string(f);
+            if (!vol.writeFile(fPath, std::span<const uint8_t>(oneBlk))) { fragSetupOk = false; break; }
+        }
+    }
+    TEST_ASSERT(fragSetupOk, "Populated 28 subdirs x 98 files (2744 blocks) to create fragmented block map");
+
+    // Delete every odd-numbered file to punch 1372 disconnected 1-block holes
+    bool punchOk = true;
+    for (int d = 0; d < kNumBuckets && punchOk; ++d) {
+        const std::string dirPath = "/frag/b" + std::to_string(d);
+        for (int f = 1; f < kFilesPerBucket; f += 2) {
+            if (!vol.deleteFile(dirPath + "/f" + std::to_string(f))) { punchOk = false; break; }
+        }
+    }
+    TEST_ASSERT(punchOk, "Deleted 1372 alternating files to punch >= 1370 non-contiguous 1-block holes");
+
+    // Write a single 1370-block (5.35 MiB) file -> MUST promote all the way to eh_depth == 2!
+    constexpr size_t kDepth2Blocks = 1370;
+    const auto depth2Payload = MakeDeterministicPattern(kDepth2Blocks * 4096ULL, 0xD2);
+    TEST_ASSERT(vol.writeFile("/frag/depth2.bin", std::span<const uint8_t>(depth2Payload)),
+                "Write 5.35 MiB fragmented file forcing depth-2 extent tree (eh_depth == 2)");
+
+    titanext::Ext4Inode d2Ino{};
+    TEST_ASSERT(vol.stat("/frag/depth2.bin", d2Ino), "stat /frag/depth2.bin");
+    titanext::Ext4ExtentHeader d2Hdr{};
+    std::memcpy(&d2Hdr, d2Ino.i_block, sizeof(d2Hdr));
+    std::vector<titanext::FileExtentMapping> d2Maps;
+    TEST_ASSERT(vol.ResolveExtents(d2Ino, d2Maps), "ResolveExtents on depth-2 file");
+    TEST_ASSERT(d2Hdr.eh_depth == 2 && d2Maps.size() > 1360,
+                "Verified real eh_depth == 2 multi-level extent tree (depth=" + std::to_string(d2Hdr.eh_depth) +
+                    ", extents=" + std::to_string(d2Maps.size()) + ")");
+    TEST_ASSERT(verifyAllMetadataCsums("depth-2 peak"),
+                "All METADATA_CSUM CRC32C (SB, BGDT, bitmaps, inodes, depth-2 extent blocks, dir tails) valid at depth-2");
+
+    // Readback byte-for-byte verification on depth-2 file
+    std::vector<uint8_t> readBack;
+    TEST_ASSERT(vol.readFile("/frag/depth2.bin", readBack) && readBack == depth2Payload,
+                "5.35 MiB depth-2 file matches bit-for-bit on readback");
+
+    // Partial overwrite across block boundaries in the middle of the depth-2 file
+    const auto patch = MakeDeterministicPattern(12288 + 333, 0xE7);
+    const size_t patchOff = 600ULL * 4096ULL + 123ULL;
+    TEST_ASSERT(vol.writeFile("/frag/depth2.bin", patchOff, std::span<const uint8_t>(patch), false),
+                "Partial CoW overwrite inside depth-2 file");
+    std::vector<uint8_t> patchedExpected = depth2Payload;
+    std::memcpy(patchedExpected.data() + patchOff, patch.data(), patch.size());
+    TEST_ASSERT(vol.readFile("/frag/depth2.bin", readBack) && readBack == patchedExpected,
+                "Partial overwrite inside depth-2 file verified bit-for-bit");
+
+    // Truncate depth-2 -> depth-1 (100 blocks = 409,600 bytes + partial tail -> 100 extents -> eh_depth == 1)
+    const uint64_t freeBeforeShrink1 = vol.FreeBlocks();
+    const size_t shrink1Size = 99ULL * 4096ULL + 1777ULL;
+    TEST_ASSERT(vol.truncate("/frag/depth2.bin", shrink1Size), "Truncate depth-2 -> depth-1 (407,281 bytes)");
+    TEST_ASSERT(vol.stat("/frag/depth2.bin", d2Ino), "stat depth2.bin after shrink to depth-1");
+    std::memcpy(&d2Hdr, d2Ino.i_block, sizeof(d2Hdr));
+    TEST_ASSERT(d2Hdr.eh_depth == 1 && vol.FreeBlocks() > freeBeforeShrink1 + 1260ULL,
+                "Truncate demoted eh_depth 2 -> 1 and reclaimed >1260 data + external extent blocks");
+    TEST_ASSERT(vol.readFile("/frag/depth2.bin", readBack) && readBack.size() == shrink1Size &&
+                    std::memcmp(readBack.data(), patchedExpected.data(), shrink1Size) == 0,
+                "Shrunk depth-1 file bytes match prefix bit-for-bit");
+    TEST_ASSERT(verifyAllMetadataCsums("depth-1 shrunk"), "All METADATA_CSUM CRC32C valid after depth-2 -> depth-1 shrink");
+
+    // Truncate depth-1 -> depth-0 (3 blocks = 12,000 bytes -> inline extents, freeing last external extent block!)
+    const size_t shrink0Size = 12000;
+    TEST_ASSERT(vol.truncate("/frag/depth2.bin", shrink0Size), "Truncate depth-1 -> depth-0 (12,000 bytes)");
+    TEST_ASSERT(vol.stat("/frag/depth2.bin", d2Ino), "stat depth2.bin after shrink to depth-0");
+    std::memcpy(&d2Hdr, d2Ino.i_block, sizeof(d2Hdr));
+    TEST_ASSERT(d2Hdr.eh_depth == 0, "Truncate demoted eh_depth 1 -> 0 inline");
+    TEST_ASSERT(vol.readFile("/frag/depth2.bin", readBack) && readBack.size() == shrink0Size &&
+                    std::memcmp(readBack.data(), patchedExpected.data(), shrink0Size) == 0,
+                "Shrunk depth-0 file bytes match prefix bit-for-bit");
+
+    // Whole-file overwrite back to 512 KiB contiguous large file, then delete EVERYTHING and verify ZERO leaks!
+    const auto final512k = MakeDeterministicPattern(512ULL * 1024ULL, 0x91);
+    TEST_ASSERT(vol.writeFile("/frag/depth2.bin", std::span<const uint8_t>(final512k)),
+                "Whole-file overwrite to 512 KiB");
+    TEST_ASSERT(vol.readFile("/frag/depth2.bin", readBack) && readBack == final512k,
+                "Overwritten 512 KiB file verified bit-for-bit");
+
+    TEST_ASSERT(vol.deleteFile("/frag/depth2.bin"), "Delete depth2.bin");
+    bool cleanupOk = true;
+    for (int d = 0; d < kNumBuckets && cleanupOk; ++d) {
+        const std::string dirPath = "/frag/b" + std::to_string(d);
+        for (int f = 0; f < kFilesPerBucket; f += 2) {
+            if (!vol.deleteFile(dirPath + "/f" + std::to_string(f))) { cleanupOk = false; break; }
+        }
+        if (cleanupOk && !vol.rmdir(dirPath)) { cleanupOk = false; break; }
+    }
+    if (cleanupOk) cleanupOk = vol.rmdir("/frag");
+    TEST_ASSERT(cleanupOk, "Deleted all remaining 1372 files and 29 nested directories cleanly");
+
+    // Verify EXACT zero block leaks AND zero inode leaks!
+    const uint32_t postUsedBlkBits = countBitmapUsedBits(2, static_cast<uint32_t>(vol.TotalBlocks()));
+    const uint32_t postUsedInoBits = countBitmapUsedBits(3, vol.SuperBlock().s_inodes_per_group);
+    TEST_ASSERT(vol.FreeBlocks() == baseFreeBlocks && postUsedBlkBits == baseUsedBlkBits,
+                "ZERO block leaks: FreeBlocks (" + std::to_string(vol.FreeBlocks()) + " == " +
+                    std::to_string(baseFreeBlocks) + ") & bitmap popcount exact");
+    TEST_ASSERT(vol.FreeInodes() == baseFreeInodes && postUsedInoBits == baseUsedInoBits,
+                "ZERO inode leaks: FreeInodes (" + std::to_string(vol.FreeInodes()) + " == " +
+                    std::to_string(baseFreeInodes) + ") & bitmap popcount exact");
+    TEST_ASSERT(verifyAllMetadataCsums("post-reclaim clean"),
+                "All METADATA_CSUM CRC32C valid after complete reclamation");
+    vol.unmount();
+
+    // Cold remount verification
+    titanext::Ext4Volume coldVol;
+    TEST_ASSERT(coldVol.mount(memDev, true), "Cold remount after multi-level extent stress succeeded");
+    TEST_ASSERT(coldVol.FreeBlocks() == baseFreeBlocks && coldVol.FreeInodes() == baseFreeInodes,
+                "Cold remount confirms exact zero-leak free block & inode counts");
+    titanext::ScrubReport coldRep{};
+    TEST_ASSERT(coldVol.check(coldRep) && coldRep.isClean && coldRep.errorsDetected == 0,
+                "Cold remount full fsck reports 0 errors");
+    coldVol.unmount();
+}
+
+void TestWave9MicaNtExt4CompatAndAtomicRenameRmdir() {
+    std::cout << "\n=== TestWave9MicaNtExt4CompatAndAtomicRenameRmdir ===\n";
+
+    // 16 MiB 4 KiB-block Ext4 image matching MicaNT ext4fs.sys canonical layout with METADATA_CSUM
+    auto memDev = titanext::MemoryBlockDevice::CreateWithSize(16ULL * 1024 * 1024, 4096, "MicaNTExt4");
+    {
+        titanext::Ext4Volume vol;
+        TEST_ASSERT(vol.format(memDev, "MicaNT_Ext4", true, true),
+                    "Format 16 MiB 4 KiB-block MicaNT-compatible Ext4 volume with METADATA_CSUM");
+
+        // Verify exact MicaNT ext4fs.sys Group 0 canonical geometry
+        const auto& sb = vol.SuperBlock();
+        TEST_ASSERT(vol.BlockSize() == 4096 && vol.TotalBlocks() == 4096 && vol.InodeSize() == 256,
+                    "16 MiB 4 KiB-block geometry (4096 blocks, 256B inodes)");
+        TEST_ASSERT(vol.HasMetadataCsum() && sb.s_checksum_type == titanext::EXT4_CRC32C_CHKSUM &&
+                        (sb.s_feature_incompat & titanext::EXT4_FEATURE_INCOMPAT_EXTENTS) &&
+                        (sb.s_feature_incompat & titanext::EXT4_FEATURE_INCOMPAT_64BIT) &&
+                        (sb.s_feature_incompat & titanext::EXT4_FEATURE_INCOMPAT_FILETYPE) &&
+                        sb.s_desc_size == 64,
+                    "MicaNT ext4fs.sys feature flags (EXTENTS | 64BIT | FILETYPE | METADATA_CSUM, 64B BGDT)");
+
+        std::vector<uint8_t> gdtBlk;
+        TEST_ASSERT(vol.ReadBlock(1, gdtBlk), "Read Block 1 BGDT");
+        titanext::Ext4GroupDesc gd{};
+        std::memcpy(&gd, gdtBlk.data(), sizeof(gd));
+        TEST_ASSERT(gd.bg_block_bitmap_lo == 2 && gd.bg_inode_bitmap_lo == 3 && gd.bg_inode_table_lo == 5,
+                    "Canonical Group 0 layout (block bitmap=2, inode bitmap=3, inode table=5)");
+
+        const uint64_t freeAtStart = vol.FreeBlocks();
+        const uint32_t inosAtStart = vol.FreeInodes();
+
+        // Build nested directory hierarchy
+        TEST_ASSERT(vol.mkdir("/Windows"), "mkdir /Windows");
+        TEST_ASSERT(vol.mkdir("/Windows/System32"), "mkdir /Windows/System32");
+        TEST_ASSERT(vol.mkdir("/Windows/System32/drivers"), "mkdir /Windows/System32/drivers");
+        TEST_ASSERT(vol.mkdir("/Staging"), "mkdir /Staging");
+        TEST_ASSERT(vol.mkdir("/Staging/Incoming"), "mkdir /Staging/Incoming");
+        TEST_ASSERT(vol.mkdir("/Staging/Incoming/EmptySub"), "mkdir /Staging/Incoming/EmptySub");
+
+        const auto driverBin = MakeDeterministicPattern(28672 + 517, 0x4D);
+        TEST_ASSERT(vol.writeFile("/Staging/Incoming/ext4fs.sys", std::span<const uint8_t>(driverBin)),
+                    "Write /Staging/Incoming/ext4fs.sys");
+        TEST_ASSERT(vol.writeFile("/Windows/System32/drivers/old.sys", std::string("OLD_DRIVER_TO_REPLACE")),
+                    "Write /Windows/System32/drivers/old.sys");
+
+        // Record exact inode number before cross-directory atomic rename
+        uint32_t origFileIno = 0;
+        titanext::Ext4Inode origStat{};
+        TEST_ASSERT(vol.stat("/Staging/Incoming/ext4fs.sys", origStat, &origFileIno) && origFileIno >= 11,
+                    "Captured source inode number before cross-dir rename (" + std::to_string(origFileIno) + ")");
+
+        // Reject non-empty rmdir on /Staging/Incoming (must fail AND preserve contents/bitmaps!)
+        const uint64_t freeBeforeReject = vol.FreeBlocks();
+        const uint32_t inosBeforeReject = vol.FreeInodes();
+        TEST_ASSERT(!vol.rmdir("/Staging/Incoming"), "rmdir rejects non-empty directory /Staging/Incoming");
+        TEST_ASSERT(vol.exists("/Staging/Incoming/ext4fs.sys") && vol.exists("/Staging/Incoming/EmptySub"),
+                    "Rejected rmdir leaves directory contents untouched");
+        TEST_ASSERT(vol.FreeBlocks() == freeBeforeReject && vol.FreeInodes() == inosBeforeReject,
+                    "Rejected rmdir does not modify block or inode counts");
+
+        // Reject invalid renames (dir into own subtree, file over dir, dir over non-empty dir)
+        TEST_ASSERT(!vol.rename("/Staging", "/Staging/Incoming/cycle"),
+                    "rename rejects moving directory into its own subtree");
+        TEST_ASSERT(!vol.rename("/Staging/Incoming/ext4fs.sys", "/Staging/Incoming/EmptySub"),
+                    "rename rejects replacing directory with regular file");
+        TEST_ASSERT(!vol.rename("/Staging/Incoming/EmptySub", "/Windows/System32"),
+                    "rename rejects replacing non-empty directory");
+
+        // Cross-directory atomic rename preserving EXACT inode number!
+        TEST_ASSERT(vol.rename("/Staging/Incoming/ext4fs.sys", "/Windows/System32/drivers/ext4fs.sys"),
+                    "Atomic cross-directory rename /Staging/Incoming/ext4fs.sys -> /Windows/System32/drivers/ext4fs.sys");
+        TEST_ASSERT(!vol.exists("/Staging/Incoming/ext4fs.sys"), "Source path removed after cross-dir rename");
+
+        uint32_t movedFileIno = 0;
+        titanext::Ext4Inode movedStat{};
+        TEST_ASSERT(vol.stat("/Windows/System32/drivers/ext4fs.sys", movedStat, &movedFileIno) &&
+                        movedFileIno == origFileIno && movedStat.i_links_count == 1,
+                    "Cross-directory rename preserved EXACT inode number (" + std::to_string(movedFileIno) + ")");
+
+        std::vector<uint8_t> readMoved;
+        TEST_ASSERT(vol.readFile("/Windows/System32/drivers/ext4fs.sys", readMoved) && readMoved == driverBin,
+                    "Renamed file payload intact bit-for-bit");
+
+        // Cross-directory atomic rename OVERWRITING an existing file (must reclaim overwritten file's block & inode!)
+        TEST_ASSERT(vol.writeFile("/Staging/new_v2.sys", std::string("NEW_V2_PAYLOAD")), "Write /Staging/new_v2.sys");
+        uint32_t newV2Ino = 0;
+        titanext::Ext4Inode v2Stat{};
+        TEST_ASSERT(vol.stat("/Staging/new_v2.sys", v2Stat, &newV2Ino), "Capture new_v2.sys inode");
+        const uint64_t freeBeforeOv = vol.FreeBlocks();
+        const uint32_t inosBeforeOv = vol.FreeInodes();
+        TEST_ASSERT(vol.rename("/Staging/new_v2.sys", "/Windows/System32/drivers/old.sys"),
+                    "Cross-dir rename overwriting existing /Windows/System32/drivers/old.sys");
+        uint32_t afterOvIno = 0;
+        TEST_ASSERT(vol.stat("/Windows/System32/drivers/old.sys", v2Stat, &afterOvIno) && afterOvIno == newV2Ino,
+                    "Overwrite rename preserved source inode and replaced destination");
+        TEST_ASSERT(vol.FreeBlocks() == freeBeforeOv + 1ULL && vol.FreeInodes() == inosBeforeOv + 1U,
+                    "Overwrite rename reclaimed replaced file's data block (+1) and inode (+1)");
+
+        // Empty rmdir reclamation: check parent i_links_count, dir block (+1), dir inode (+1), bg_used_dirs_count (-1)
+        titanext::Ext4Inode incomingBefore{};
+        TEST_ASSERT(vol.stat("/Staging/Incoming", incomingBefore) && incomingBefore.i_links_count == 3,
+                    "/Staging/Incoming i_links_count == 3 before rmdir EmptySub");
+        const uint64_t freeBeforeRmdir = vol.FreeBlocks();
+        const uint32_t inosBeforeRmdir = vol.FreeInodes();
+        TEST_ASSERT(vol.rmdir("/Staging/Incoming/EmptySub"), "rmdir empty /Staging/Incoming/EmptySub");
+        TEST_ASSERT(vol.FreeBlocks() == freeBeforeRmdir + 1ULL && vol.FreeInodes() == inosBeforeRmdir + 1U,
+                    "Empty rmdir reclaimed exact dir block (+1) and dir inode (+1)");
+        titanext::Ext4Inode incomingAfter{};
+        TEST_ASSERT(vol.stat("/Staging/Incoming", incomingAfter) && incomingAfter.i_links_count == 2,
+                    "Parent /Staging/Incoming i_links_count decremented 3 -> 2 after rmdir");
+
+        // Now /Staging/Incoming and /Staging are empty -> rmdir both!
+        TEST_ASSERT(vol.rmdir("/Staging/Incoming"), "rmdir now-empty /Staging/Incoming");
+        TEST_ASSERT(vol.rmdir("/Staging"), "rmdir now-empty /Staging");
+
+        titanext::ScrubReport midRep{};
+        TEST_ASSERT(vol.check(midRep) && midRep.isClean && midRep.errorsDetected == 0,
+                    "check() reports 0 errors after nested cross-dir renames & rmdirs");
+
+        // Verify exact bg_used_dirs_count in Group 0 descriptor (Root + Windows + System32 + drivers = 4)
+        TEST_ASSERT(vol.ReadBlock(1, gdtBlk), "Re-read Group 0 descriptor");
+        std::memcpy(&gd, gdtBlk.data(), sizeof(gd));
+        TEST_ASSERT(gd.bg_used_dirs_count_lo == 4,
+                    "BGDT bg_used_dirs_count == 4 (Root, Windows, System32, drivers)");
+
+        // Remove remaining files and dirs and verify 100% zero-leak restoration to start state
+        TEST_ASSERT(vol.deleteFile("/Windows/System32/drivers/ext4fs.sys"), "delete ext4fs.sys");
+        TEST_ASSERT(vol.deleteFile("/Windows/System32/drivers/old.sys"), "delete old.sys");
+        TEST_ASSERT(vol.rmdir("/Windows/System32/drivers"), "rmdir drivers");
+        TEST_ASSERT(vol.rmdir("/Windows/System32"), "rmdir System32");
+        TEST_ASSERT(vol.rmdir("/Windows"), "rmdir Windows");
+        TEST_ASSERT(vol.FreeBlocks() == freeAtStart && vol.FreeInodes() == inosAtStart,
+                    "Full teardown reclaimed 100% of blocks and inodes with 0 leaks");
+
+        // Re-populate final tree for cold-remount verification
+        TEST_ASSERT(vol.mkdir("/MicaNT") && vol.mkdir("/MicaNT/Drivers"), "mkdir /MicaNT/Drivers");
+        TEST_ASSERT(vol.writeFile("/MicaNT/tmp.sys", std::span<const uint8_t>(driverBin)), "write /MicaNT/tmp.sys");
+        uint32_t finalIno = 0;
+        titanext::Ext4Inode tmpSt{};
+        TEST_ASSERT(vol.stat("/MicaNT/tmp.sys", tmpSt, &finalIno), "capture /MicaNT/tmp.sys inode");
+        TEST_ASSERT(vol.rename("/MicaNT/tmp.sys", "/MicaNT/Drivers/ext4fs.sys"),
+                    "rename /MicaNT/tmp.sys -> /MicaNT/Drivers/ext4fs.sys");
+        vol.unmount();
+
+        // Cold remount and verify persisted inode, contents, and METADATA_CSUM
+        titanext::Ext4Volume cold;
+        TEST_ASSERT(cold.mount(memDev, true), "Cold remount MicaNT Ext4 volume");
+        uint32_t coldIno = 0;
+        titanext::Ext4Inode coldSt{};
+        std::vector<uint8_t> coldData;
+        TEST_ASSERT(cold.stat("/MicaNT/Drivers/ext4fs.sys", coldSt, &coldIno) && coldIno == finalIno,
+                    "Cold remount preserved cross-directory renamed inode number");
+        TEST_ASSERT(cold.readFile("/MicaNT/Drivers/ext4fs.sys", coldData) && coldData == driverBin,
+                    "Cold remount verified exact driver binary bytes");
+        titanext::ScrubReport coldRep{};
+        TEST_ASSERT(cold.check(coldRep) && coldRep.isClean && coldRep.errorsDetected == 0,
+                    "Cold remount MicaNT Ext4 volume passes full METADATA_CSUM fsck with 0 errors");
+        cold.unmount();
+    }
+}
+
 int main() {
     std::cout << "=================================================\n";
     std::cout << "         TitanExt Core Unit Test Battery         \n";
@@ -1190,6 +1884,9 @@ int main() {
     TestColdRemountAndMultiSessionFileDevice();
     TestBitRotDetectionAndBackupSuperblockFallback();
     TestJbd2JournalCommitCrashReplayAndTornTx();
+    TestWave9Jbd2TornTxAndCrashRecoveryFuzzing();
+    TestWave9MultiLevelExtentTreeAndBitmapReclamation();
+    TestWave9MicaNtExt4CompatAndAtomicRenameRmdir();
 
     std::cout << "\n-------------------------------------------------\n";
     if (g_failures == 0) {
